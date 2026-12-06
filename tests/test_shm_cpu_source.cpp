@@ -134,4 +134,22 @@ TEST(IntervalGuardLive, SetsAndRestoresIncludingOnException) {
   EXPECT_GE(snap.cores.size(), 1U);
 }
 
+TEST(IntervalGuardLive, ReleasingGuardDoesNotCopyAnotherLease) {
+  if (::access(CPUSTAT_DEV_PATH, R_OK) != 0) GTEST_SKIP() << "no readable " CPUSTAT_DEV_PATH;
+  ShmCpuSource observer;
+  const uint32_t before = observer.interval_us();
+  {
+    auto other = std::make_unique<IntervalGuard>(&observer, 2000);
+    ASSERT_TRUE(other->active());
+    ASSERT_EQ(wait_interval(observer, 2000), 2000U);
+    {
+      IntervalGuard rescue(&observer, 1000);
+      ASSERT_TRUE(rescue.active());
+      EXPECT_EQ(wait_interval(observer, 1000), 1000U);
+    }
+    EXPECT_EQ(wait_interval(observer, 2000), 2000U);
+  }
+  EXPECT_EQ(wait_interval(observer, before), before);
+}
+
 }  // namespace

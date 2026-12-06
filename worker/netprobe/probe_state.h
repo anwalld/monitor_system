@@ -14,6 +14,7 @@ struct ProbePeriod {
   double timeout_rate = 0.0;
   uint64_t ok = 0;
   uint64_t timeouts = 0;
+  int64_t sample_mono_ns = 0;
 };
 
 class ProbeState {
@@ -23,7 +24,7 @@ class ProbeState {
   // 记录一次已发出的请求。
   void on_sent(uint16_t seq, uint32_t target, int64_t sent_ns);
   // 发送失败：直接计一次超时。
-  void on_send_failed() { ++timeouts_; }
+  void on_send_failed(int64_t now_ns);
   // 收到回包：seq 在队列中且来源是该请求的目标时计一次成功并返回 true；否则（迟到、伪造）丢弃返回 false。
   bool on_reply(uint16_t seq, uint32_t src, int64_t recv_ns);
   // 队头等待超过超时时间的请求计超时并出队，返回本次新增的超时数。
@@ -44,6 +45,7 @@ class ProbeState {
   std::deque<Pending> pending_;
   uint64_t ok_ = 0;
   uint64_t timeouts_ = 0;
+  int64_t sample_mono_ns_ = 0;
   double sum_ms_ = 0.0;
   double sumsq_ms_ = 0.0;
 };

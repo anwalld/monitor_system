@@ -39,6 +39,7 @@ bool ShmCpuSource::read(CpuSnapshot& out) {
   uint32_t n = 0;
   if (!lm::read_cpustat(shm_, buf_, n) || n == 0) return false;
   out.cores.resize(n);
+  out.sample_mono_ns = buf_[0].stamp_us * 1000;
   for (uint32_t i = 0; i < n; ++i) {
     out.cores[i].cpu = i;
     out.cores[i].idle = buf_[i].idle_us + buf_[i].iowait_us;

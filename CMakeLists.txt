@@ -25,6 +25,7 @@ find_package(Threads REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(yaml-cpp REQUIRED)
 include(cmake/grpc.cmake)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 if(LM_BUILD_TESTS)
   include(FetchContent)

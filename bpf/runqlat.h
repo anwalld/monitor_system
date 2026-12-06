@@ -14,7 +14,7 @@
 #define RUNQ_BUCKETS 208
 #define RUNQ_LINEAR 8          /* 前 8 个桶是 0..7 微秒，每桶 1 微秒 */
 #define RUNQ_SUB_SHIFT 3       /* 每个 2 的幂区间分 2^3 = 8 份 */
-#define RUNQ_START_ENTRIES 10240
+#define RUNQ_START_ENTRIES 10240 /* LRU 入队表容量；满时淘汰旧记录 */
 
 #if defined(__bpf__)
 #define RUNQ_INLINE static __always_inline

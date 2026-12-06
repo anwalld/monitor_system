@@ -25,7 +25,7 @@ using RescueEndSink = std::function<void(const RescueEnd&)>;
 class RescueSession {
  public:
   RescueSession(NodeTable& table, RescueStart start, RescueParams p, StateSink sink,
-                RescueEndSink end_sink = {});
+                RescueEndSink end_sink = {}, std::shared_ptr<grpc::ChannelCredentials> credentials = {});
   ~RescueSession();
 
   void start();
@@ -44,6 +44,7 @@ class RescueSession {
   const RescueParams p_;
   StateSink sink_;
   RescueEndSink end_sink_;
+  std::shared_ptr<grpc::ChannelCredentials> credentials_;
   mutable std::mutex mu_;
   RescueTracker tracker_;
   std::atomic<bool> done_{false};
@@ -54,8 +55,9 @@ class RescueSession {
 // 管理所有急救会话：同一节点同时最多一个。只在调度主循环线程里调用。
 class RescueManager {
  public:
-  RescueManager(NodeTable& table, RescueParams p, StateSink sink, RescueEndSink end_sink = {})
-      : table_(table), p_(p), sink_(std::move(sink)), end_sink_(std::move(end_sink)) {}
+  RescueManager(NodeTable& table, RescueParams p, StateSink sink, RescueEndSink end_sink = {},
+                std::shared_ptr<grpc::ChannelCredentials> credentials = {})
+      : table_(table), p_(p), sink_(std::move(sink)), end_sink_(std::move(end_sink)), credentials_(std::move(credentials)) {}
   ~RescueManager() { stop(); }
 
   void launch(const RescueStart& s);
@@ -69,6 +71,7 @@ class RescueManager {
   const RescueParams p_;
   StateSink sink_;
   RescueEndSink end_sink_;
+  std::shared_ptr<grpc::ChannelCredentials> credentials_;
   std::map<std::string, std::unique_ptr<RescueSession>> sessions_;
   uint64_t finished_ = 0;
 };

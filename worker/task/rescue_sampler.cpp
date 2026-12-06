@@ -29,6 +29,7 @@ void RescueSampler::end() {
 }
 
 lm::Sample RescueSampler::sample() {
+  if (guard_) guard_->renew_if_due();
   lm::Sample s = latest_ ? latest_() : lm::Sample{};
   if (source_ && source_->read(snap_)) {
     if (calc_.update(snap_, core_busy_, cpu_busy_) == BusyResult::kUpdated) has_busy_ = true;

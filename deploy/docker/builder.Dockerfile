@@ -11,6 +11,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler \
         libspdlog-dev libyaml-cpp-dev libhiredis-dev libmariadb-dev \
         libdrogon-dev libjsoncpp-dev uuid-dev zlib1g-dev libpq-dev libsqlite3-dev libbrotli-dev \
-        clang llvm libbpf-dev linux-tools-generic \
+        clang llvm libbpf-dev libelf-dev libssl-dev linux-tools-generic \
         stress procps \
     && rm -rf /var/lib/apt/lists/*

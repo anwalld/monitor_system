@@ -19,9 +19,9 @@ int64_t mono_us() {
 }  // namespace
 
 RescueSession::RescueSession(NodeTable& table, RescueStart start, RescueParams p, StateSink sink,
-                             RescueEndSink end_sink)
+                             RescueEndSink end_sink, std::shared_ptr<grpc::ChannelCredentials> credentials)
     : table_(table), start_(std::move(start)), p_(p), sink_(std::move(sink)),
-      end_sink_(std::move(end_sink)),
+      end_sink_(std::move(end_sink)), credentials_(std::move(credentials)),
       tracker_(p.timeout_ms * 1000) {}
 
 RescueSession::~RescueSession() {
@@ -44,8 +44,9 @@ void RescueSession::run() {
   // 单独的 channel：本地子通道池，不与探测、上报共用连接
   grpc::ChannelArguments args;
   args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+  if (credentials_) args.SetSslTargetNameOverride(start_.node_id);
   auto stub = lm::WorkerTask::NewStub(
-      grpc::CreateCustomChannel(start_.addr, grpc::InsecureChannelCredentials(), args));
+      grpc::CreateCustomChannel(start_.addr, credentials_ ? credentials_ : grpc::InsecureChannelCredentials(), args));
   grpc::ClientContext ctx;
   ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(p_.max_ms + 1000));
   auto stream = stub->Rescue(&ctx);
@@ -161,7 +162,7 @@ void RescueManager::launch(const RescueStart& s) {
   if (sessions_.count(s.node_id) != 0) return;
   spdlog::warn("节点 {} 开始急救：选中概率 {:.3f} < {:.3f}/{}，T {:.3f}", s.node_id, s.prob,
                p_.prob_factor, s.candidates, s.timeout_count);
-  auto sess = std::make_unique<RescueSession>(table_, s, p_, sink_, end_sink_);
+  auto sess = std::make_unique<RescueSession>(table_, s, p_, sink_, end_sink_, credentials_);
   sess->start();
   sessions_[s.node_id] = std::move(sess);
 }

@@ -17,6 +17,7 @@ struct CoreTimes {
 
 struct CpuSnapshot {
   std::vector<CoreTimes> cores;  // 按 CPU 编号升序
+  uint64_t sample_mono_ns = 0;   // 来源自带的单调时钟戳；0 表示同步读取时计时
 };
 
 class CpuSource {

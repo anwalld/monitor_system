@@ -21,6 +21,7 @@
 #include "ingest/collector_service.h"
 #include "ingest/node_table.h"
 #include "lm/clock.h"
+#include "lm/admission_tls.h"
 #include "lm/config.h"
 #include "lm/log.h"
 #include "scheduler_loop.h"
@@ -81,6 +82,19 @@ int main(int argc, char** argv) {
     return 2;
   }
   topt.online_window_ms = topt.scoring.lost_after_ms;
+  topt.ticket_mode = cfg.get<bool>("allocation.require_ticket", false);
+  std::shared_ptr<grpc::ServerCredentials> server_credentials = grpc::InsecureServerCredentials();
+  std::shared_ptr<grpc::ChannelCredentials> admission_credentials;
+  if (topt.ticket_mode) {
+    try {
+      const auto tls = lm::AdmissionTls::load(cfg);
+      server_credentials = tls.server();
+      admission_credentials = tls.channel();
+    } catch (const std::exception& e) {
+      spdlog::critical("{}", e.what());
+      return 1;
+    }
+  }
   lm::manager::NodeTable table(topt);
   lm::manager::StorageQueue queue(cfg.get<std::size_t>("storage.queue_capacity", 4096));
 
@@ -118,6 +132,8 @@ int main(int argc, char** argv) {
 
   lm::manager::CollectorService collector(table, queue);
   lm::manager::SchedulerService::Options sopt;
+  collector.set_admission_credentials(admission_credentials);
+  sopt.admission_credentials = admission_credentials;
   sopt.allow_policy = cfg.get<bool>("allocation.allow_policy", true);
   lm::manager::SchedulerService scheduler(table, sopt);
   lm::manager::AdvisorService advisor(table);  // AI 负载预测（M9）
@@ -126,7 +142,7 @@ int main(int argc, char** argv) {
   const std::string listen = cfg.get<std::string>("listen", "0.0.0.0:50051");
   grpc::ServerBuilder builder;
   int bound_port = 0;
-  builder.AddListeningPort(listen, grpc::InsecureServerCredentials(), &bound_port);
+  builder.AddListeningPort(listen, server_credentials, &bound_port);
   builder.RegisterService(&collector);
   builder.RegisterService(&scheduler);
   builder.RegisterService(&advisor);
@@ -169,10 +185,10 @@ int main(int argc, char** argv) {
     a.events.push_back(lm::manager::event_from_rescue_end(e));
     queue.push(std::move(a));
   };
-  lm::manager::RescueManager rescue(table, topt.breaker.rescue, sink, end_sink);
+  lm::manager::RescueManager rescue(table, topt.breaker.rescue, sink, end_sink, admission_credentials);
   lm::manager::SchedulerLoop loop(table, {}, sink, &rescue);
   loop.set_task_sink(task_sink);
-  lm::manager::Prober prober(table, topt.breaker, sink);
+  lm::manager::Prober prober(table, topt.breaker, sink, admission_credentials);
 
   // 看板接口（M7）：REST + WebSocket，独立线程
   lm::manager::WebServer::Options wopt;

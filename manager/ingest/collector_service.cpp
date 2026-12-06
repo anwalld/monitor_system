@@ -2,7 +2,11 @@
 
 #include <spdlog/spdlog.h>
 
+#include <sys/random.h>
+
+#include "lm/admission_tls.h"
 #include "lm/clock.h"
+#include "task.grpc.pb.h"
 
 namespace lm::manager {
 
@@ -11,8 +15,35 @@ grpc::Status CollectorService::Report(grpc::ServerContext* ctx, const lm::Sample
   if (auto why = table_.validate(*req)) {
     return {grpc::StatusCode::INVALID_ARGUMENT, *why};
   }
+  const std::string ip = parse_peer_ip(ctx->peer());
+  std::unique_lock<std::mutex> serial(snapshot_mu_, std::defer_lock);
+  if (creds_) {
+    if (lm::admission_peer(*ctx) != req->node_id() || req->worker_incarnation() == 0 || ip.empty()) {
+      return {grpc::StatusCode::PERMISSION_DENIED, "Worker identity does not match node"};
+    }
+    serial.lock();
+    const auto addr = join_host_port(ip, table_.options().worker_port);
+    grpc::ChannelArguments args;
+    args.SetSslTargetNameOverride(req->node_id());  // Verify the configured node identity, not the transport IP.
+    auto stub = lm::WorkerTask::NewStub(grpc::CreateCustomChannel(addr, creds_, args));
+    lm::AdmissionSnapshotReq challenge;
+    std::string nonce(24, '\0');
+    if (::getentropy(nonce.data(), nonce.size()) != 0) return {grpc::StatusCode::UNAVAILABLE, "no entropy"};
+    challenge.set_challenge(nonce);
+    grpc::ClientContext outgoing;
+    outgoing.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(300));
+    lm::AdmissionSnapshot snapshot;
+    if (!stub->GetAdmissionSnapshot(&outgoing, challenge, &snapshot).ok() ||
+        snapshot.challenge() != nonce || snapshot.node_id() != req->node_id() ||
+        snapshot.worker_incarnation() != req->worker_incarnation() ||
+        snapshot.covered_event_seq() < req->contiguous_event_seq() ||
+        !table_.reconcile_ticket(snapshot)) {
+      return {grpc::StatusCode::FAILED_PRECONDITION, "Worker snapshot not confirmed"};
+    }
+  }
   AcceptedSample acc;
-  const auto r = table_.apply(*req, parse_peer_ip(ctx->peer()), lm::mono_ms(), lm::wall_ms(), &acc);
+  const auto r = table_.apply(*req, ip, lm::mono_ms(), lm::wall_ms(), &acc);
+  if (serial.owns_lock()) serial.unlock();
   switch (r) {
     case NodeTable::Result::kAccepted:
       accepted_.fetch_add(1, std::memory_order_relaxed);
@@ -67,12 +98,20 @@ grpc::Status CollectorService::Report(grpc::ServerContext* ctx, const lm::Sample
   return grpc::Status::OK;
 }
 
-grpc::Status CollectorService::OnTaskEvent(grpc::ServerContext* /*ctx*/, const lm::TaskEvent* req,
+grpc::Status CollectorService::OnTaskEvent(grpc::ServerContext* ctx, const lm::TaskEvent* req,
                                            lm::Ack* /*resp*/) {
   if (req->kind() == lm::TaskEvent::KIND_UNSPECIFIED) {
     return {grpc::StatusCode::INVALID_ARGUMENT, "kind 不能为 KIND_UNSPECIFIED"};
   }
   if (req->task_id().empty()) return {grpc::StatusCode::INVALID_ARGUMENT, "task_id 不能为空"};
+  if (creds_) {
+    const auto node = lm::admission_peer(*ctx);
+    if (node.empty() || !table_.ticket_event(node, req->worker_incarnation(), req->event_seq())) {
+      return {grpc::StatusCode::FAILED_PRECONDITION, "event requires current Worker and continuous sequence"};
+    }
+  } else if (req->worker_incarnation() != 0) {
+    return {grpc::StatusCode::FAILED_PRECONDITION, "ticket mode disabled"};
+  }
   const auto r = table_.on_event(req->task_id(), req->kind(), lm::mono_ms());
   if (task_sink_) {
     // 迟到的也发：在途账已结算，但 task 表要更新（timeout → done）

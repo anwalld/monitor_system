@@ -107,7 +107,7 @@ deploy/install-worker.sh -m <manager_ip>:50051 -u ubuntu worker1 worker2 worker3
 
 ## 构建
 
-依赖：CMake ≥ 3.20、C++17 编译器、gRPC、Protobuf、spdlog、yaml-cpp、hiredis；Manager 另需 mariadb-connector-c 和 Drogon（缺少时 MySQL 写入、看板接口编为桩）；eBPF 需 clang、libbpf、bpftool（仅 Linux，缺少时自动跳过）；看板需 Node.js 22+。redis-plus-plus 和 GoogleTest 找不到时自动下载构建。
+依赖：CMake ≥ 3.20、C++17 编译器、gRPC、Protobuf、OpenSSL、spdlog、yaml-cpp、hiredis；Manager 另需 mariadb-connector-c 和 Drogon（缺少时 MySQL 写入、看板接口编为桩）；eBPF 需 clang、libbpf、libelf、bpftool（仅 Linux）；看板需 Node.js 22+。redis-plus-plus 和 GoogleTest 找不到时自动下载构建。
 
 <details open>
 <summary><b>Ubuntu 24.04</b>（Worker 与 Manager 的目标环境）</summary>
@@ -115,8 +115,8 @@ deploy/install-worker.sh -m <manager_ip>:50051 -u ubuntu worker1 worker2 worker3
 ```bash
 sudo apt install -y build-essential cmake ninja-build pkg-config \
     libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler \
-    libspdlog-dev libyaml-cpp-dev libhiredis-dev \
-    clang llvm libbpf-dev linux-tools-generic
+    libssl-dev libspdlog-dev libyaml-cpp-dev libhiredis-dev \
+    clang llvm libbpf-dev libelf-dev linux-tools-generic
 cmake -S . -B build -G Ninja      # 输出中应有“eBPF：已启用”
 cmake --build build
 ctest --test-dir build --output-on-failure
@@ -128,7 +128,7 @@ ctest --test-dir build --output-on-failure
 <summary><b>macOS</b>（开发机，能编译和跑单元测试，Worker 只能在 Linux 上运行）</summary>
 
 ```bash
-brew install cmake ninja grpc protobuf spdlog yaml-cpp hiredis
+brew install cmake ninja grpc protobuf openssl@3 spdlog yaml-cpp hiredis
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(brew --prefix)"
 cmake --build build && ctest --test-dir build
 ```
@@ -170,6 +170,8 @@ LM_REDIS_PASSWORD=... ./build/manager/manager -c config/manager.yaml
 ./build/experiments/lm-bench allocate -m 127.0.0.1:50051 -n 1000   # 申请 1000 次，打印各 Worker 被选中比例
 ./build/experiments/lm-bench submit -m 127.0.0.1:50051 -r 10 -d 60 --token <token>  # 每秒 10 个任务压测
 ```
+
+共享遥测页和票据模式默认关闭。共享页可在 [`config/worker.yaml`](config/worker.yaml) 设置 `edge_telemetry_path`；票据模式需同时启用 Worker 的 `task.require_ticket` 和 Manager 的 `allocation.require_ticket`、配置双向 TLS 并预创建私有账本。部署约束和测试边界见[验收记录](docs/edge-telemetry-validation.md)。
 
 ### Worker 的自动降级
 

@@ -5,6 +5,68 @@
 
 namespace lm::manager {
 
+bool TicketOccupancy::reconcile(const AdmissionSnapshot& s) {
+  if (!s.worker_incarnation() || !s.snapshot_fence() || retired_.count(s.worker_incarnation())) return false;
+  const bool changed = incarnation_ != s.worker_incarnation();
+  if (!changed && (s.snapshot_fence() <= fence_ || s.covered_event_seq() < event_ || s.covered_event_seq() < covered_ ||
+                   s.covered_event_seq() < gap_)) return false;
+  std::set<Key> snapshot;
+  for (const auto& m : s.members()) {
+    if (m.job_id().empty() || m.attempt_id() == 0 ||
+        (m.state() != AdmissionSnapshot::Member::RESERVED && m.state() != AdmissionSnapshot::Member::RUNNING &&
+         m.state() != AdmissionSnapshot::Member::FROZEN)) return false;
+    snapshot.emplace(m.job_id(), m.attempt_id());
+  }
+  if (changed && incarnation_) retired_.insert(incarnation_);
+  for (auto it = reservations_.begin(); it != reservations_.end();) {
+    // A newer Worker fence serializes against IssueLease. The full snapshot
+    // then proves either presence or that an older delayed issuance cannot run.
+    if (it->second.state != Reservation::InFlight &&
+        (changed || s.snapshot_fence() > it->second.fence)) {
+      it = reservations_.erase(it);
+    } else ++it;
+  }
+  incarnation_ = s.worker_incarnation();
+  covered_ = event_ = s.covered_event_seq();
+  gap_ = 0;
+  fence_ = s.snapshot_fence();
+  limit_ = s.max_concurrent();
+  members_ = std::move(snapshot);
+  ready_ = true;
+  return true;
+}
+
+bool TicketOccupancy::event(uint64_t incarnation, uint64_t sequence) {
+  if (incarnation == 0 || incarnation != incarnation_ || sequence == 0) return false;
+  if (sequence <= event_) return true;
+  if (sequence != event_ + 1) {
+    ready_ = false;
+    gap_ = std::max(gap_, sequence);
+    return false;
+  }
+  event_ = sequence;
+  return true;
+}
+
+size_t TicketOccupancy::used() const {
+  size_t count = members_.size();
+  for (const auto& entry : reservations_) if (!members_.count(entry.first)) ++count;
+  return count;
+}
+
+bool TicketOccupancy::reserve(const Key& key) {
+  return !full() && !members_.count(key) && reservations_.emplace(key, Pending{Reservation::InFlight, fence_}).second;
+}
+
+void TicketOccupancy::finish(const Key& key, bool issued, bool definite) {
+  auto it = reservations_.find(key);
+  if (it == reservations_.end()) return;
+  if (issued) it->second.state = Reservation::Issued;
+  else if (definite) reservations_.erase(it);
+  else it->second.state = Reservation::Unknown;
+}
+
+
 namespace {
 
 [[noreturn]] void fail(const std::string& key, const std::string& why) {

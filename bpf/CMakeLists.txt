@@ -28,7 +28,7 @@ endforeach()
 
 add_custom_command(
   OUTPUT ${_gen}/runqlat.bpf.o
-  COMMAND ${LM_BPF_CLANG} -g -O2 -target bpf -D__TARGET_ARCH_${_bpf_arch}
+  COMMAND ${LM_BPF_CLANG} -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_${_bpf_arch}
           -I${_gen} -I${CMAKE_CURRENT_SOURCE_DIR} ${_libbpf_inc}
           -Wall -Werror -Wno-missing-declarations  # vmlinux.h 里的匿名声明会触发该警告
           -c ${CMAKE_CURRENT_SOURCE_DIR}/runqlat.bpf.c -o ${_gen}/runqlat.bpf.o
@@ -50,3 +50,15 @@ add_library(lm_bpf_runqlat INTERFACE)
 add_dependencies(lm_bpf_runqlat lm_bpf_runqlat_gen)
 target_include_directories(lm_bpf_runqlat INTERFACE ${_gen} ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lm_bpf_runqlat INTERFACE PkgConfig::LIBBPF)
+
+add_custom_command(
+  OUTPUT ${_gen}/rclcpp_cb.skel.h
+  COMMAND ${LM_BPF_CLANG} -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_${_bpf_arch}
+          -I${_gen} -I${CMAKE_CURRENT_SOURCE_DIR} ${_libbpf_inc}
+          -Wall -Werror -Wno-missing-declarations
+          -c ${CMAKE_CURRENT_SOURCE_DIR}/rclcpp_cb.bpf.c -o ${_gen}/rclcpp_cb.bpf.o
+  COMMAND ${LM_BPFTOOL} gen skeleton ${_gen}/rclcpp_cb.bpf.o name rclcpp_cb_bpf > ${_gen}/rclcpp_cb.skel.h
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/rclcpp_cb.bpf.c ${CMAKE_CURRENT_SOURCE_DIR}/runqlat.h ${_gen}/vmlinux.h
+  VERBATIM)
+add_custom_target(lm_bpf_rclcpp_gen DEPENDS ${_gen}/rclcpp_cb.skel.h)
+add_dependencies(lm_bpf_runqlat lm_bpf_rclcpp_gen)

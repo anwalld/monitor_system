@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "admission_controller.h"
 #include "event_sender.h"
 #include "rescue_sampler.h"
 #include "lm/config.h"
@@ -22,6 +23,10 @@ struct TaskConfig {
   std::string listen = "0.0.0.0:50052";
   std::vector<std::string> allowed_commands;
   std::string token;
+  std::string work_root_dir;
+  bool require_ticket = false;
+  std::string ledger_path, manager_identity, node_id;
+  uint64_t incarnation = 0;
   int max_concurrent = 0;  // 解析后为实际值（0 → 2 × 核数）
   uint32_t default_timeout_s = 300;
   uint32_t max_timeout_s = 3600;
@@ -44,6 +49,11 @@ class TaskService final : public lm::WorkerTask::Service {
   grpc::Status Rescue(grpc::ServerContext* ctx,
                       grpc::ServerReaderWriter<lm::RescueResp, lm::RescueReq>* stream) override;
 
+  grpc::Status QueryAttempt(grpc::ServerContext*, const lm::AttemptQueryReq*, lm::AttemptQueryResp*) override;
+  grpc::Status IssueLease(grpc::ServerContext*, const lm::IssueLeaseReq*, lm::AdmissionTicket*) override;
+  grpc::Status GetAdmissionSnapshot(grpc::ServerContext*, const lm::AdmissionSnapshotReq*, lm::AdmissionSnapshot*) override;
+  void decorate(lm::Sample&) const;
+
   uint64_t rescues() const { return rescues_.load(); }
   bool rescue_active() const { return rescue_active_.load(); }
 
@@ -53,12 +63,15 @@ class TaskService final : public lm::WorkerTask::Service {
   uint64_t rejected() const { return rejected_.load(); }
 
  private:
-  void emit(const std::string& task_id, lm::TaskEvent::Kind kind, uint32_t exec_ms);
+  void emit(const std::string& task_id, lm::TaskEvent::Kind kind, uint32_t exec_ms, uint64_t attempt_id = 0);
 
   const TaskConfig cfg_;
   const std::unordered_set<std::string> allowed_;
   EventSender& events_;
   RescueSampler* sampler_;
+  std::unique_ptr<AdmissionController> admission_;
+  uint64_t snapshot_fence_ = 0;  // Under state_mu_.
+  mutable std::mutex state_mu_;  // Serialize state transitions and event publication.
   std::mutex rescue_mu_;  // 同一时刻只服务一条急救流
   std::atomic<bool> rescue_active_{false};
   std::atomic<uint64_t> rescues_{0};

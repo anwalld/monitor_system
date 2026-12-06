@@ -41,6 +41,10 @@ NodeTable::Result NodeTable::apply(const lm::Sample& s, std::string_view peer_ip
   if (validate(s)) return Result::kInvalid;
 
   std::lock_guard<std::mutex> lk(mu_);
+  if (opt_.ticket_mode) {
+    const auto t = tickets_.find(s.node_id());
+    if (t == tickets_.end() || t->second.incarnation() != s.worker_incarnation()) return Result::kStale;
+  }
   auto [it, inserted] = nodes_.try_emplace(s.node_id());
   NodeState& n = it->second;
   if (inserted) {
@@ -49,9 +53,10 @@ NodeTable::Result NodeTable::apply(const lm::Sample& s, std::string_view peer_ip
     n.br.mode = NodeMode::kSlowStart;  // 新节点 → 慢启动
     n.br.since_ms = now_mono_ms;
     n.br.since_wall_ms = now_wall_ms;
-  } else if (s.seq() <= n.last_seq) {
+  } else if (s.seq() <= n.last_seq &&
+             (!opt_.ticket_mode || s.worker_incarnation() == n.latest.worker_incarnation())) {
     // 乱序或重复；只有在节点已经沉默超过 restart_gap 时才认为是 Worker 重启后的新进程
-    if (now_mono_ms - n.last_seen_mono_ms <= opt_.restart_gap_ms) return Result::kStale;
+    if (opt_.ticket_mode || now_mono_ms - n.last_seen_mono_ms <= opt_.restart_gap_ms) return Result::kStale;
   }
 
   n.addr = join_host_port(peer_ip, opt_.worker_port);
@@ -168,6 +173,44 @@ SelectResult NodeTable::allocate(int64_t now_mono_ms, double u, const std::strin
   return r;
 }
 
+bool NodeTable::reconcile_ticket(const AdmissionSnapshot& s) {
+  std::lock_guard<std::mutex> lk(mu_);
+  return tickets_[s.node_id()].reconcile(s);
+}
+
+bool NodeTable::ticket_event(const std::string& id, uint64_t incarnation, uint64_t sequence) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto t = tickets_.find(id);
+  return t != tickets_.end() && t->second.event(incarnation, sequence);
+}
+
+SelectResult NodeTable::reserve_ticket(int64_t now, double u, const TicketOccupancy::Key& key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  for (const auto& t : tickets_) {
+    if (t.second.contains(key)) return {};
+  }
+  auto r = select_locked(now, u, true);
+  if (r.pick) {
+    auto& t = tickets_.at(r.pick->node_id);
+    if (!t.reserve(key)) return {};
+    r.pick->incarnation = t.incarnation();
+    r.pick->snapshot_fence = t.fence();
+  }
+  return r;
+}
+
+bool NodeTable::finish_ticket(const std::string& id, uint64_t incarnation, const TicketOccupancy::Key& key,
+                              bool issued, bool definite) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto& t = tickets_.at(id);
+  if (t.incarnation() != incarnation) {
+    t.finish(key, false, true);
+    return false;
+  }
+  t.finish(key, issued, definite);
+  return t.ready();
+}
+
 InflightLedger::MarkResult NodeTable::mark_sent(const std::string& task_id, int64_t now_mono_ms) {
   std::lock_guard<std::mutex> lk(mu_);
   return ledger_.mark_sent(task_id, now_mono_ms);
@@ -276,7 +319,14 @@ SelectResult NodeTable::select_locked(int64_t now_mono_ms, double u, bool use_pr
       ++r.evicted;
       continue;
     }
-    if (n.max_concurrent > 0) {
+    if (opt_.ticket_mode) {
+      const auto t = tickets_.find(id);
+      if (t == tickets_.end() || t->second.incarnation() != n.latest.worker_incarnation() ||
+          t->second.full() || n.latest.running_slots() >= n.max_concurrent) {
+        ++r.full;
+        continue;
+      }
+    } else if (n.max_concurrent > 0) {
       const auto* c = ledger_.node(n.node_id);
       if (c != nullptr && c->inflight_tasks >= static_cast<int64_t>(n.max_concurrent)) {
         ++r.full;  // 在途已满：只跳过本次选择，不影响分数与状态机

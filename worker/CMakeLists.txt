@@ -5,13 +5,15 @@ add_library(lm_worker_collector STATIC
   collector/shm_cpu_source.cpp
   collector/interval_guard.cpp
   collector/runq_histogram.cpp
-  collector/runq_probe.cpp)
+  collector/runq_probe.cpp
+  collector/rclcpp_probe.cpp)
 target_include_directories(lm_worker_collector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lm_worker_collector PUBLIC lm_common lm_proto)
 target_include_directories(lm_worker_collector PUBLIC ${PROJECT_SOURCE_DIR}/bpf)  # runqlat.h
 if(LM_HAVE_BPF)
   target_compile_definitions(lm_worker_collector PUBLIC LM_HAVE_BPF)
-  target_link_libraries(lm_worker_collector PUBLIC lm_bpf_runqlat)
+  pkg_check_modules(LM_LIBELF REQUIRED IMPORTED_TARGET libelf)
+  target_link_libraries(lm_worker_collector PUBLIC lm_bpf_runqlat PRIVATE PkgConfig::LM_LIBELF)
 endif()
 
 # 网卡链路质量（M4）：Linux 专用部分在源文件内按 __linux__ 编译，其他平台为桩
@@ -39,11 +41,12 @@ add_library(lm_worker_task_runner STATIC
 target_include_directories(lm_worker_task_runner PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/task)
 
 add_library(lm_worker_task STATIC
+  task/admission_controller.cpp
   task/event_sender.cpp
   task/rescue_sampler.cpp
   task/task_service.cpp)
 target_include_directories(lm_worker_task PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/task)
-target_link_libraries(lm_worker_task PUBLIC lm_worker_task_runner lm_worker_collector lm_common lm_proto)
+target_link_libraries(lm_worker_task PUBLIC lm_worker_task_runner lm_worker_collector lm_common lm_proto PRIVATE OpenSSL::Crypto)
 
 add_executable(worker main.cpp)
 target_link_libraries(worker PRIVATE lm_worker_collector lm_worker_reporter lm_worker_netprobe lm_worker_task)

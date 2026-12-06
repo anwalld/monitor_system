@@ -26,6 +26,10 @@ message Sample {
   float disk_util = 10;
   repeated NicStat nics = 11;
   uint32 max_concurrent = 12;      // 任务服务并发上限；0 = 未开任务服务或不限制
+  uint64 worker_incarnation = 13;
+  uint64 contiguous_event_seq = 14;
+  uint32 running_slots = 15;       // 运行槽与冻结槽之和
+  optional float rclcpp_cb_p99_us = 16;
 }
 
 message TaskEvent {
@@ -34,6 +38,9 @@ message TaskEvent {
   Kind kind = 2;
   int64 ts_ms = 3;
   uint32 exec_ms = 4;
+  uint64 worker_incarnation = 5;
+  uint64 event_seq = 6;
+  uint64 attempt_id = 7;
 }
 
 message Ack {}

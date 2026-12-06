@@ -3,12 +3,14 @@
 //   --dry-run  不连接 Manager，把每条样本以 JSON 打印到标准输出
 
 #include <unistd.h>
+#include <sys/random.h>
 
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -19,8 +21,10 @@
 #include "collector/collector.h"
 #include "collector/proc_readers.h"
 #include "collector/runq_probe.h"
+#include "collector/rclcpp_probe.h"
 #include "collector/shm_cpu_source.h"
 #include "netprobe/nic_monitor.h"
+#include "lm/admission_tls.h"
 #include "lm/clock.h"
 #include "lm/config.h"
 #include "lm/log.h"
@@ -149,6 +153,21 @@ int main(int argc, char** argv) {
 
   std::string node_id = cfg.get<std::string>("node_id", "");
   if (node_id.empty()) node_id = default_node_id();
+  task_cfg.node_id = node_id;
+  std::optional<lm::AdmissionTls> tls;
+  if (task_cfg.require_ticket && !dry_run) {
+    if (!task_cfg.enabled || ::getentropy(&task_cfg.incarnation, sizeof(task_cfg.incarnation)) != 0 ||
+        task_cfg.incarnation == 0) {
+      spdlog::critical("Ticket mode requires an enabled task server and a random incarnation");
+      return 1;
+    }
+    try {
+      tls = lm::AdmissionTls::load(cfg);
+    } catch (const std::exception& e) {
+      spdlog::critical("{}", e.what());
+      return 1;
+    }
+  }
   const auto collect_interval =
       std::chrono::milliseconds(cfg.get<int>("collect_interval_ms", 1000));
   lm::worker::Reporter::Options ropt;
@@ -222,13 +241,17 @@ int main(int argc, char** argv) {
       nullptr,
   };
   if (nic_monitor) {
-    readers.nics = [nic_monitor] { return nic_monitor->collect(); };
+    readers.nics = [nic_monitor](std::vector<lm::worker::ProbePeriod>* periods) {
+      return nic_monitor->collect(periods);
+    };
   }
   if (runq) {
     auto window = std::make_shared<lm::worker::RunqWindow>();
     readers.runq = [runq, window] {
       lm::worker::RunqResult r;
       lm::worker::RunqCumulative cum;
+      // 先取事件时钟，避免直方图读取后发生的新事件把上一窗口标得过新。
+      const auto sample_mono_ns = runq->last_event_mono_ns();
       if (!runq->read(cum)) {
         r.status = lm::worker::RunqResult::kFailed;
         return r;
@@ -236,14 +259,28 @@ int main(int argc, char** argv) {
       if (auto st = window->update(cum)) {
         r.status = lm::worker::RunqResult::kOk;
         r.stats = *st;
+        r.sample_mono_ns = sample_mono_ns;
       } else {
         r.status = lm::worker::RunqResult::kBaseline;
       }
       return r;
     };
   }
+  std::unique_ptr<lm::worker::RclcppProbe> rclcpp;
+  const auto rclcpp_path = cfg.get<std::string>("rclcpp_uprobe.path", "");
+  if (!rclcpp_path.empty()) {
+    try {
+      rclcpp = std::make_unique<lm::worker::RclcppProbe>(
+          rclcpp_path, cfg.get<std::string>("rclcpp_uprobe.symbol", ""),
+          cfg.get<std::string>("rclcpp_uprobe.expected_build_id", ""));
+      readers.rclcpp_p99 = [&rclcpp] { return rclcpp->read(); };
+    } catch (const std::exception& e) {
+      spdlog::warn("rclcpp_uprobe skipped: {}", e.what());
+    }
+  }
   lm::worker::Collector collector(node_id, std::move(cpu_source), std::move(readers), ring,
-                                  collect_interval);
+                                  collect_interval,
+                                  cfg.get<std::string>("edge_telemetry_path", ""));
 
   std::unique_ptr<lm::worker::Reporter> reporter;
   std::unique_ptr<lm::worker::EventSender> events;
@@ -270,8 +307,8 @@ int main(int argc, char** argv) {
     args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, 500);
     args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 500);
     args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
-    auto channel = grpc::CreateCustomChannel(manager, grpc::InsecureChannelCredentials(), args);
-    reporter = std::make_unique<lm::worker::Reporter>(ring, channel, ropt);
+    auto channel = grpc::CreateCustomChannel(
+        manager, tls ? tls->channel() : grpc::InsecureChannelCredentials(), args);
     spdlog::info("worker 启动，node_id={}，manager={}", node_id, manager);
 
     if (task_cfg.enabled) {
@@ -281,7 +318,9 @@ int main(int argc, char** argv) {
         spdlog::critical("清空 ambient capability 失败：{}，为安全起见不启动任务服务", err);
         return 1;
       }
-      events = std::make_unique<lm::worker::EventSender>(channel, lm::worker::EventSender::Options{});
+      lm::worker::EventSender::Options event_options;
+      event_options.worker_incarnation = task_cfg.incarnation;
+      events = std::make_unique<lm::worker::EventSender>(channel, event_options);
       // 急救：独立的 CPU 来源（与采集线程同类型），其余字段取采集线程的最新样本
       const bool use_shm = dynamic_cast<lm::worker::ShmCpuSource*>(cpu_source_raw) != nullptr;
       rescue_sampler = std::make_unique<lm::worker::RescueSampler>(
@@ -290,11 +329,16 @@ int main(int argc, char** argv) {
             return std::make_unique<lm::worker::ProcCpuSource>();
           },
           [&collector] { return collector.latest(); });
-      task_service =
-          std::make_unique<lm::worker::TaskService>(task_cfg, *events, rescue_sampler.get());
+      try {
+        task_service = std::make_unique<lm::worker::TaskService>(task_cfg, *events, rescue_sampler.get());
+      } catch (const std::exception& e) {
+        spdlog::critical("{}", e.what());
+        return 1;
+      }
+      if (tls) ropt.decorate = [&task_service](lm::Sample& sample) { task_service->decorate(sample); };
       grpc::ServerBuilder builder;
       int bound = 0;
-      builder.AddListeningPort(task_cfg.listen, grpc::InsecureServerCredentials(), &bound);
+      builder.AddListeningPort(task_cfg.listen, tls ? tls->server() : grpc::InsecureServerCredentials(), &bound);
       builder.RegisterService(task_service.get());
       grpc::ResourceQuota quota("lm-task");
       quota.SetMaxThreads(task_cfg.max_concurrent + 4);
@@ -313,6 +357,7 @@ int main(int argc, char** argv) {
     } else {
       spdlog::info("任务服务未开启（task.enabled: false）");
     }
+    reporter = std::make_unique<lm::worker::Reporter>(ring, channel, ropt);
   }
 
   collector.start();

@@ -125,6 +125,10 @@ bool RunqProbe::read(RunqCumulative& out) {
   return true;
 }
 
+uint64_t RunqProbe::last_event_mono_ns() const {
+  return __atomic_load_n(&impl_->skel->bss->last_event_mono_ns, __ATOMIC_RELAXED);
+}
+
 }  // namespace lm::worker
 
 #else  // !LM_HAVE_BPF
@@ -136,6 +140,7 @@ struct RunqProbe::Impl {};
 RunqProbe::RunqProbe() { throw std::runtime_error("构建时未启用 eBPF（LM_HAVE_BPF 未定义）"); }
 RunqProbe::~RunqProbe() = default;
 bool RunqProbe::read(RunqCumulative&) { return false; }
+uint64_t RunqProbe::last_event_mono_ns() const { return 0; }
 
 }  // namespace lm::worker
 

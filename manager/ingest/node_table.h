@@ -119,6 +119,8 @@ struct SelectResult {
     std::string addr;
     double weight = 0;
     double prob = 0;
+    uint64_t incarnation = 0;
+    uint64_t snapshot_fence = 0;
   };
   std::optional<Pick> pick;
   std::size_t total = 0;
@@ -143,6 +145,7 @@ class NodeTable {
 
   struct Options {
     uint16_t worker_port = 50052;
+    bool ticket_mode = false;
     int64_t restart_gap_ms = 3000;  // 距上次上报超过该时间、seq 变小视为 Worker 重启
     int64_t online_window_ms = 3000;
     std::size_t max_node_id_len = 64;
@@ -184,6 +187,11 @@ class NodeTable {
   // 选择并记账（一次加锁）。选中时 task_id 记入在途账（状态 ALLOCATED）。
   SelectResult allocate(int64_t now_mono_ms, double u, const std::string& task_id,
                         uint64_t input_bytes, Policy policy = Policy::kScore);
+  bool reconcile_ticket(const AdmissionSnapshot&);
+  bool ticket_event(const std::string&, uint64_t incarnation, uint64_t sequence);
+  SelectResult reserve_ticket(int64_t now, double u, const TicketOccupancy::Key&);
+  bool finish_ticket(const std::string&, uint64_t incarnation, const TicketOccupancy::Key&,
+                     bool issued, bool definite);
   InflightLedger::MarkResult mark_sent(const std::string& task_id, int64_t now_mono_ms);
   InflightLedger::EventResult on_event(const std::string& task_id, lm::TaskEvent::Kind kind,
                                        int64_t now_mono_ms);
@@ -245,6 +253,7 @@ class NodeTable {
   mutable std::mutex mu_;
   std::unordered_map<std::string, NodeState> nodes_;
   InflightLedger ledger_;
+  std::unordered_map<std::string, TicketOccupancy> tickets_;
   // 对照策略的状态（M10），锁内读写；select() 为 const 接口，所以是 mutable
   mutable uint64_t rr_next_ = 0;
   mutable std::unordered_map<std::string, int64_t> wrr_current_;

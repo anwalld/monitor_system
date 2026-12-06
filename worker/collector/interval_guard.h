@@ -1,16 +1,14 @@
 #pragma once
 
-// 刷新周期守卫：作用域内把 cpustat 刷新周期改为指定值（急救用 1000 微秒），离开作用域时恢复进入前的周期。
+// 刷新周期守卫：用独立打开文件持有 cpustat 租约，离开作用域时只释放本租约。
 // 来源不是共享页时什么也不做；设置失败只记警告，不影响采集。M6 急救流程使用。
-// Worker 进程崩溃时由内核模块在打开文件释放时恢复默认周期兜底。
 
+#include <chrono>
 #include <cstdint>
 
 #include "cpu_source.h"
 
 namespace lm::worker {
-
-class ShmCpuSource;
 
 class IntervalGuard {
  public:
@@ -19,12 +17,13 @@ class IntervalGuard {
   IntervalGuard(const IntervalGuard&) = delete;
   IntervalGuard& operator=(const IntervalGuard&) = delete;
 
-  // 是否真的改了周期（析构时才会恢复）。
-  bool active() const { return shm_ != nullptr; }
+  bool active() const { return fd_ >= 0; }
+  void renew_if_due();
 
  private:
-  ShmCpuSource* shm_ = nullptr;
-  uint32_t previous_us_ = 0;
+  int fd_ = -1;
+  uint32_t interval_us_;
+  std::chrono::steady_clock::time_point renew_at_;
 };
 
 }  // namespace lm::worker

@@ -22,9 +22,10 @@ using StateSink = std::function<void(const StateChange&)>;
 
 class Prober {
  public:
-  Prober(NodeTable& table, const BreakerParams& p, StateSink sink)
+  Prober(NodeTable& table, const BreakerParams& p, StateSink sink,
+         std::shared_ptr<grpc::ChannelCredentials> credentials = {})
       : table_(table), interval_ms_(p.probe_interval_ms), timeout_ms_(p.probe_timeout_ms),
-        sink_(std::move(sink)) {}
+        sink_(std::move(sink)), credentials_(std::move(credentials)) {}
   ~Prober() { stop(); }
 
   void start();
@@ -35,13 +36,14 @@ class Prober {
   uint64_t failed() const { return failed_.load(); }
 
  private:
-  lm::WorkerTask::Stub* stub_for(const std::string& addr);
+  lm::WorkerTask::Stub* stub_for(const std::string& addr, const std::string& node);
   void run();
 
   NodeTable& table_;
   const int64_t interval_ms_;
   const int64_t timeout_ms_;
   StateSink sink_;
+  std::shared_ptr<grpc::ChannelCredentials> credentials_;
   std::map<std::string, std::unique_ptr<lm::WorkerTask::Stub>> stubs_;  // 只在探测线程里用
   uint64_t seq_ = 0;
   std::atomic<uint64_t> ok_{0};
