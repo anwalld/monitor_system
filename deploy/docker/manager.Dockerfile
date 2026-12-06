@@ -4,7 +4,7 @@
 FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake ninja-build git ca-certificates pkg-config \
+        build-essential cmake ninja-build git ca-certificates pkg-config libssl-dev \
         libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler \
         libspdlog-dev libyaml-cpp-dev libhiredis-dev libmariadb-dev \
         libdrogon-dev libjsoncpp-dev uuid-dev zlib1g-dev libpq-dev libsqlite3-dev libbrotli-dev \

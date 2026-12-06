@@ -9,6 +9,11 @@ void ProbeState::on_sent(uint16_t seq, uint32_t target, int64_t sent_ns) {
   pending_.push_back({seq, target, sent_ns});
 }
 
+void ProbeState::on_send_failed(int64_t now_ns) {
+  ++timeouts_;
+  sample_mono_ns_ = std::max(sample_mono_ns_, now_ns);
+}
+
 bool ProbeState::on_reply(uint16_t seq, uint32_t src, int64_t recv_ns) {
   for (auto it = pending_.begin(); it != pending_.end(); ++it) {
     if (it->seq != seq) continue;
@@ -16,6 +21,7 @@ bool ProbeState::on_reply(uint16_t seq, uint32_t src, int64_t recv_ns) {
     const double ms = static_cast<double>(std::max<int64_t>(0, recv_ns - it->sent_ns)) / 1e6;
     pending_.erase(it);
     ++ok_;
+    sample_mono_ns_ = std::max(sample_mono_ns_, recv_ns);
     sum_ms_ += ms;
     sumsq_ms_ += ms * ms;
     return true;
@@ -28,6 +34,7 @@ int ProbeState::expire(int64_t now_ns) {
   while (!pending_.empty() && now_ns - pending_.front().sent_ns > timeout_ns_) {
     pending_.pop_front();
     ++timeouts_;
+    sample_mono_ns_ = std::max(sample_mono_ns_, now_ns);
     ++n;
   }
   return n;
@@ -37,6 +44,8 @@ ProbePeriod ProbeState::take() {
   ProbePeriod p;
   p.ok = ok_;
   p.timeouts = timeouts_;
+  p.sample_mono_ns = sample_mono_ns_;
+  sample_mono_ns_ = 0;
   if (ok_ > 0) {
     const double n = static_cast<double>(ok_);
     p.rtt_ms = sum_ms_ / n;

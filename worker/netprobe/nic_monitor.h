@@ -35,7 +35,8 @@ class NicMonitor {
   // 构造真实数据源（Prober、SockDiag、sysfs 计数），并启动探测线程。失败抛 std::runtime_error。
   static std::unique_ptr<NicMonitor> create(const NetProbeConfig& cfg, const std::vector<NicSpec>& nics);
 
-  std::vector<lm::NicStat> collect();
+  // 可选输出同一批 ICMP 样本及其原始事件时间，顺序与返回值一致。
+  std::vector<lm::NicStat> collect(std::vector<ProbePeriod>* periods = nullptr);
 
  private:
   std::vector<std::string> names_;

@@ -32,6 +32,7 @@ class Reporter {
     std::chrono::milliseconds phase{-1};
     // 任务服务的并发上限，每条上报都带上；0 表示未开任务服务或不限制。
     uint32_t max_concurrent = 0;
+    std::function<void(lm::Sample&)> decorate;
   };
 
   Reporter(SampleRing& ring, std::shared_ptr<grpc::Channel> channel, Options opt);

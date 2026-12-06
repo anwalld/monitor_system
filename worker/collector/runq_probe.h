@@ -22,6 +22,9 @@ class RunqProbe {
   // 读取各核求和后的累计值。失败返回 false。
   bool read(RunqCumulative& out);
 
+  // 从映射的 .bss 读取最近调度切换时间；0 表示尚未观察到事件。
+  uint64_t last_event_mono_ns() const;
+
   // 是否在用批量读取（内核不支持时退回逐个键读取）。
   bool batch_lookup() const { return batch_ok_; }
 

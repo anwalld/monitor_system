@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -89,6 +90,23 @@ TEST(EventSender, GivesUpAfterThreeAttempts) {
   ASSERT_TRUE(wait_for([&] { return s.dropped_failed() == 1; }));
   s.stop();
   EXPECT_EQ(calls.load(), 3);
+}
+
+TEST(EventSender, AckDoesNotCrossMissingEvent) {
+  auto options = fast();
+  options.worker_incarnation = 99;
+  options.max_attempts = 1;
+  EventSender s([](const lm::TaskEvent& e, std::chrono::milliseconds) {
+    EXPECT_EQ(e.worker_incarnation(), 99u);
+    if (e.event_seq() == 2) return grpc::Status(grpc::StatusCode::UNAVAILABLE, "lost");
+    return grpc::Status::OK;
+  }, options);
+  for (int i = 0; i < 3; ++i) s.enqueue(ev("a", lm::TaskEvent::DONE));
+  s.start();
+  EXPECT_TRUE(wait_for([&] { return s.sent() == 2; }));
+  s.stop();
+  EXPECT_EQ(s.contiguous_event_seq(), 1u);
+  EXPECT_EQ(s.last_enqueued_seq(), 3u);
 }
 
 TEST(EventSender, FullQueueDropsOldest) {
@@ -274,6 +292,32 @@ TEST(TaskService, TimeoutReturnsMinusOne) {
   ASSERT_TRUE(h.submit("t1", "/bin/sh", {"-c", "sleep 100 & sleep 100"}, &r, 1).ok());
   EXPECT_EQ(r.exit_code(), -1);
   EXPECT_GE(r.exec_ms(), 900U);
+}
+
+TEST(TaskService, ChecksWorkRootAndInjectsOnlyApprovedEnvironment) {
+  auto c = enabled_cfg();
+  c.work_root_dir = LM_CONFIG_DIR;
+  Harness h(c);
+  lm::TaskReq req;
+  req.set_task_id("environment");
+  req.set_command("/bin/sh");
+  req.add_args("-c");
+  req.add_args("printf '%s:%s' \"$ROS_DOMAIN_ID\" \"$LM_ATTEMPT_DIR\"");
+  req.set_ros_domain_id(232);
+  req.set_attempt_work_dir(std::string(LM_CONFIG_DIR) + "/new-attempt");
+  lm::TaskResult result;
+  grpc::ClientContext valid;
+  ASSERT_TRUE(h.stub->Submit(&valid, req, &result).ok());
+  EXPECT_EQ(result.stdout_tail(), "232:" + std::filesystem::canonical(LM_CONFIG_DIR).string() +
+                                      "/new-attempt");
+  req.set_ros_domain_id(233);
+  req.clear_attempt_work_dir();
+  grpc::ClientContext out_of_range;
+  ASSERT_TRUE(h.stub->Submit(&out_of_range, req, &result).ok());
+  EXPECT_EQ(result.stdout_tail(), ":");
+  req.set_attempt_work_dir(std::string(LM_CONFIG_DIR) + "/../outside");
+  grpc::ClientContext escaped;
+  EXPECT_EQ(h.stub->Submit(&escaped, req, &result).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(TaskService, Probe) {

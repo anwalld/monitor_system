@@ -37,6 +37,9 @@ endfunction()
 lm_add_test(test_common test_ring.cpp test_config.cpp test_rate_limiter.cpp test_seqlock.cpp)
 target_link_libraries(test_common PRIVATE lm_common)
 
+lm_add_test(test_edge_telemetry_shm test_edge_telemetry_shm.cpp)
+target_link_libraries(test_edge_telemetry_shm PRIVATE lm_common)
+
 lm_add_test(test_worker test_cpu_busy.cpp test_proc_readers.cpp test_collector.cpp test_shm_cpu_source.cpp test_runq_histogram.cpp)
 target_link_libraries(test_worker PRIVATE lm_worker_collector)
 lm_add_test(test_netprobe test_netprobe.cpp)
@@ -44,12 +47,16 @@ target_link_libraries(test_netprobe PRIVATE lm_worker_netprobe lm_worker_collect
 
 lm_add_test(test_task_runner test_task_runner.cpp)
 target_link_libraries(test_task_runner PRIVATE lm_worker_task_runner)
+lm_add_test(test_fd_isolation test_fd_isolation.cpp)
+target_link_libraries(test_fd_isolation PRIVATE lm_worker_task_runner)
+lm_add_test(test_admission_controller test_admission_controller.cpp)
+target_link_libraries(test_admission_controller PRIVATE lm_worker_task)
 
 target_compile_definitions(test_worker PRIVATE LM_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
 if(LM_BUILD_MANAGER)
   lm_add_test(test_manager test_node_table.cpp test_storage_queue.cpp test_redis_writer.cpp
-    test_scoring.cpp test_inflight.cpp test_breaker.cpp test_cold_storage.cpp test_mysql_writer.cpp test_web_json.cpp)
+    test_scoring.cpp test_inflight.cpp test_inflight_watermark.cpp test_breaker.cpp test_cold_storage.cpp test_mysql_writer.cpp test_web_json.cpp)
   target_link_libraries(test_manager PRIVATE lm_manager_ingest lm_manager_storage lm_manager_api lm_manager_web)
   target_compile_definitions(test_manager PRIVATE LM_CONFIG_DIR="${PROJECT_SOURCE_DIR}/config")
 endif()

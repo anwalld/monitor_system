@@ -27,6 +27,7 @@ class EventSender {
 
   struct Options {
     std::size_t capacity = 1024;
+    uint64_t worker_incarnation = 0;
     std::chrono::milliseconds deadline{500};
     int max_attempts = 3;
     std::chrono::milliseconds backoff{200};  // 第 k 次重试前等 backoff × 2^(k−1)
@@ -41,6 +42,8 @@ class EventSender {
 
   void enqueue(lm::TaskEvent e);
 
+  uint64_t contiguous_event_seq() const { return contiguous_.load(); }
+  uint64_t last_enqueued_seq() const;
   uint64_t sent() const { return sent_.load(); }
   uint64_t dropped_failed() const { return dropped_failed_.load(); }
   uint64_t dropped_full() const { return dropped_full_.load(); }
@@ -58,6 +61,8 @@ class EventSender {
   std::deque<lm::TaskEvent> q_;
   bool stopping_ = false;
   bool started_ = false;
+  uint64_t next_seq_ = 1;  // mu_
+  std::atomic<uint64_t> contiguous_{0};
   lm::RateLimiter fail_log_{std::chrono::seconds(10)};
   std::atomic<uint64_t> sent_{0};
   std::atomic<uint64_t> dropped_failed_{0};

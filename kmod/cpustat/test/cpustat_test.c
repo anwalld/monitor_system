@@ -194,6 +194,8 @@ int main(int argc, char **argv)
 		if (pipe(pipefd) != 0)
 			return 2;
 		pid = fork();
+		if (pid < 0)
+			return 2;
 		if (pid == 0) {
 			int cfd = open(CPUSTAT_DEV_PATH, O_RDONLY);
 
@@ -214,7 +216,39 @@ int main(int argc, char **argv)
 		sleep_ms(20);
 		CHECK(s->interval_us == CPUSTAT_DEFAULT_INTERVAL_US,
 		      "interval restored to %u after kill -9", s->interval_us);
+		close(pipefd[0]);
 	}
+
+	/* 9. 交错关闭：分别请求 1 ms 和 2 ms，关闭最短租约后由另一个接管。 */
+	{
+		int a = open(CPUSTAT_DEV_PATH, O_RDONLY | O_CLOEXEC);
+		int b = open(CPUSTAT_DEV_PATH, O_RDONLY | O_CLOEXEC);
+
+		CHECK(a >= 0 && b >= 0 && set_interval(a, 1000) == 0 && set_interval(b, 2000) == 0,
+		      "opened and set two independent leases");
+		sleep_ms(20);
+		CHECK(s->interval_us == 1000, "shortest lease wins: %u", s->interval_us);
+		close(a);
+		sleep_ms(20);
+		CHECK(s->interval_us == 2000, "surviving lease wins: %u", s->interval_us);
+		close(b);
+		sleep_ms(20);
+		CHECK(s->interval_us == CPUSTAT_DEFAULT_INTERVAL_US,
+		      "last lease closed: %u", s->interval_us);
+	}
+
+	/* 10. 同一打开文件及映射保留，过期回落后可再次续租。 */
+	CHECK(set_interval(fd, 1000) == 0, "set lease on mapped file");
+	sleep_ms(20);
+	CHECK(s->interval_us == 1000, "mapped file in high-frequency mode: %u", s->interval_us);
+	sleep_ms(CPUSTAT_LEASE_TTL_MS + 100);
+	CHECK(s->interval_us == CPUSTAT_DEFAULT_INTERVAL_US,
+	      "lease expired while mapping and fd are still open: %u", s->interval_us);
+	CHECK(set_interval(fd, 2000) == 0, "renew expired lease on same fd");
+	sleep_ms(20);
+	CHECK(s->interval_us == 2000, "renewed lease active: %u", s->interval_us);
+	munmap((void *)s, sizeof(*s));
+	close(fd);
 
 	printf("%s: %d failure(s)\n", failures ? "FAILED" : "ALL PASS", failures);
 	return failures ? 1 : 0;

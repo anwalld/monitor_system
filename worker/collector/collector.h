@@ -16,8 +16,10 @@
 
 #include "cpu_source.h"
 #include "runq_histogram.h"
+#include "lm/edge_telemetry_shm.h"
 #include "lm/ring.h"
 #include "monitor.pb.h"
+#include "netprobe/probe_state.h"
 
 namespace lm::worker {
 
@@ -28,6 +30,7 @@ struct RunqResult {
   enum Status { kOk, kBaseline, kFailed, kDisabled };
   Status status = kDisabled;
   RunqStats stats;
+  uint64_t sample_mono_ns = 0;
 };
 
 // 各项指标的读取接口，便于测试替换。runq 为空等同 kDisabled（不设置调度延迟字段）。
@@ -35,13 +38,15 @@ struct MetricReaders {
   std::function<std::optional<double>()> mem_avail_ratio;
   std::function<std::optional<double>(int64_t now_mono_ms)> disk_util;
   std::function<RunqResult()> runq;
-  std::function<std::vector<lm::NicStat>()> nics;  // 为空或返回空向量时 nics 不填
+  std::function<std::vector<lm::NicStat>(std::vector<ProbePeriod>*)> nics;
+  std::function<std::optional<float>()> rclcpp_p99;
 };
 
 class Collector {
  public:
   Collector(std::string node_id, std::unique_ptr<CpuSource> cpu, MetricReaders readers,
-            SampleRing& ring, std::chrono::milliseconds interval);
+            SampleRing& ring, std::chrono::milliseconds interval,
+            const std::string& edge_telemetry_path = {});
   ~Collector();
 
   void start();
@@ -58,6 +63,8 @@ class Collector {
  private:
   void run();
   std::optional<RunqStats> read_runq();
+  void update_edge_nics(const std::vector<lm::NicStat>& nics,
+                        const std::vector<ProbePeriod>& periods);
   float read_with_fallback(const char* name, std::optional<double> v, float& last, int& fails);
 
   const std::string node_id_;
@@ -65,6 +72,8 @@ class Collector {
   MetricReaders readers_;
   SampleRing& ring_;
   const std::chrono::milliseconds interval_;
+  std::optional<lm::EdgeTelemetryWriter> edge_writer_;
+  lm_edge_telemetry_shm edge_{};
 
   CpuBusyCalculator busy_;
   CpuSnapshot snap_;

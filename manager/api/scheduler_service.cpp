@@ -5,6 +5,7 @@
 #include <spdlog/spdlog.h>
 
 #include "lm/clock.h"
+#include "lm/admission_tls.h"
 
 namespace lm::manager {
 
@@ -22,7 +23,7 @@ double SchedulerService::uniform() {
   return std::uniform_real_distribution<double>(0.0, 1.0)(rng_);
 }
 
-grpc::Status SchedulerService::Allocate(grpc::ServerContext* /*ctx*/, const lm::AllocateReq* req,
+grpc::Status SchedulerService::Allocate(grpc::ServerContext* ctx, const lm::AllocateReq* req,
                                         lm::AllocateResp* resp) {
   if (req->client_id().empty()) {
     return {grpc::StatusCode::INVALID_ARGUMENT, "client_id 不能为空"};
@@ -42,13 +43,56 @@ grpc::Status SchedulerService::Allocate(grpc::ServerContext* /*ctx*/, const lm::
   const double u = uniform();  // 锁外生成随机数和 task_id
   const uint64_t seq = next_seq_.fetch_add(1, std::memory_order_relaxed);
   std::string task_id = prefix_ + "-" + std::to_string(seq);
-  const SelectResult r = table_.allocate(lm::mono_ms(), u, task_id, req->input_bytes(), *policy);
+  const bool ticket_mode = opt_.admission_credentials != nullptr;
+  const TicketOccupancy::Key key{req->job_id().empty() ? task_id : req->job_id(),
+                                 req->attempt_id() == 0 ? 1 : req->attempt_id()};
+  std::string peer;
+  if (ticket_mode) {
+    peer = lm::admission_peer(*ctx);
+    if (peer.empty()) return {grpc::StatusCode::UNAUTHENTICATED, "client certificate required"};
+    if (req->task_fingerprint().size() != 32 || key.first.size() > 128 || *policy != Policy::kScore) {
+      return {grpc::StatusCode::INVALID_ARGUMENT, "ticket allocation requires SHA-256 and score policy"};
+    }
+  } else if (!req->task_fingerprint().empty()) {
+    return {grpc::StatusCode::FAILED_PRECONDITION, "ticket mode disabled"};
+  }
+  const SelectResult r = ticket_mode ? table_.reserve_ticket(lm::mono_ms(), u, key)
+                                     : table_.allocate(lm::mono_ms(), u, task_id, req->input_bytes(), *policy);
   if (!r.pick) {
     rejected_.fetch_add(1, std::memory_order_relaxed);
     return {grpc::StatusCode::RESOURCE_EXHAUSTED,
             "没有可用节点：总数 " + std::to_string(r.total) + "，剔除 " + std::to_string(r.evicted) +
                 "，失联 " + std::to_string(r.lost) + "，在途已满 " +
                 std::to_string(r.full)};
+  }
+  if (ticket_mode) {
+    grpc::ChannelArguments args;
+    args.SetSslTargetNameOverride(r.pick->node_id);
+    auto stub = lm::WorkerTask::NewStub(grpc::CreateCustomChannel(r.pick->addr, opt_.admission_credentials, args));
+    IssueLeaseReq lease;
+    lease.set_worker_incarnation(r.pick->incarnation);
+    lease.set_snapshot_fence(r.pick->snapshot_fence);
+    lease.set_task_id(task_id);
+    lease.set_job_id(key.first);
+    lease.set_attempt_id(key.second);
+    lease.set_task_fingerprint(req->task_fingerprint());
+    lease.set_submitter_identity(peer);
+    grpc::ClientContext outgoing;
+    outgoing.set_deadline(std::min(ctx->deadline(), std::chrono::system_clock::now() + std::chrono::seconds(1)));
+    AdmissionTicket ticket;
+    auto status = stub->IssueLease(&outgoing, lease, &ticket);
+    const bool issued = status.ok() && ticket.node_id() == r.pick->node_id &&
+        ticket.worker_incarnation() == r.pick->incarnation && ticket.job_id() == key.first &&
+        ticket.attempt_id() == key.second && ticket.ticket_id().size() == 24;
+    const bool definite = status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED ||
+        status.error_code() == grpc::StatusCode::ALREADY_EXISTS ||
+        status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
+        status.error_code() == grpc::StatusCode::FAILED_PRECONDITION ||
+        status.error_code() == grpc::StatusCode::PERMISSION_DENIED;
+    const bool current = table_.finish_ticket(r.pick->node_id, r.pick->incarnation, key, issued, definite);
+    if (!status.ok()) return status;
+    if (!issued || !current) return {grpc::StatusCode::FAILED_PRECONDITION, "Worker lease generation changed"};
+    *resp->mutable_ticket() = std::move(ticket);
   }
   if (task_sink_) {
     TaskChange c;

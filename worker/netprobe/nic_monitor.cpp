@@ -47,7 +47,7 @@ NicMonitor::~NicMonitor() {
   if (src_.stop) src_.stop();
 }
 
-std::vector<lm::NicStat> NicMonitor::collect() {
+std::vector<lm::NicStat> NicMonitor::collect(std::vector<ProbePeriod>* periods) {
   const std::size_t n = names_.size();
   std::vector<ProbePeriod> probe = src_.probe ? src_.probe() : std::vector<ProbePeriod>{};
   probe.resize(n);
@@ -87,6 +87,7 @@ std::vector<lm::NicStat> NicMonitor::collect() {
     out[i].set_rx_bps(last_rx_[i]);
     out[i].set_tx_bps(last_tx_[i]);
   }
+  if (periods) *periods = std::move(probe);
   return out;
 }
 

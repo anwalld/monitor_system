@@ -87,7 +87,7 @@ struct Prober::Impl {
       if (r == static_cast<ssize_t>(pkt.size())) {
         n.state.on_sent(seq, t.addr, now);
       } else {
-        n.state.on_send_failed();
+        n.state.on_send_failed(now);
       }
     }
   }

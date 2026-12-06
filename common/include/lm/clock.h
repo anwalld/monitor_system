@@ -2,8 +2,16 @@
 
 #include <chrono>
 #include <cstdint>
+#include <time.h>
 
 namespace lm {
+
+// 跨进程契约固定为 CLOCK_MONOTONIC，而非依赖 C++ 时钟的实现纪元。
+inline uint64_t mono_ns() {
+  timespec ts{};
+  if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+}
 
 // Unix 毫秒（墙上时间），用于样本时间戳与 Redis 中的时间。
 inline int64_t wall_ms() {

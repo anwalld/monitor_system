@@ -8,6 +8,8 @@
 #include <deque>
 #include <utility>
 #include <list>
+#include <set>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -15,9 +17,37 @@
 
 #include "lm/config.h"
 #include "monitor.pb.h"
+#include "task.pb.h"
 #include "scoring/selector.h"
 
 namespace lm::manager {
+
+// Called under NodeTable's lock; this ledger performs no IO.
+class TicketOccupancy {
+ public:
+  using Key = std::pair<std::string, uint64_t>;
+  bool reconcile(const AdmissionSnapshot& s);
+  bool event(uint64_t incarnation, uint64_t sequence);
+  bool reserve(const Key& key);
+  void finish(const Key& key, bool issued, bool definite);
+  size_t used() const;
+  bool contains(const Key& k) const { return members_.count(k) || reservations_.count(k); }
+  uint64_t fence() const { return fence_; }
+  uint64_t incarnation() const { return incarnation_; }
+  bool ready() const { return ready_; }
+  bool full() const { return !ready_ || used() >= limit_; }
+
+ private:
+  uint64_t incarnation_ = 0, event_ = 0, covered_ = 0, gap_ = 0, fence_ = 0;
+  uint32_t limit_ = 0;
+  bool ready_ = false;
+  std::set<uint64_t> retired_;
+  std::set<Key> members_;
+  enum class Reservation { InFlight, Issued, Unknown };
+  struct Pending { Reservation state; uint64_t fence; };
+  std::map<Key, Pending> reservations_;
+};
+
 
 struct InflightParams {
   int64_t ack_timeout_ms = 30 * 1000;

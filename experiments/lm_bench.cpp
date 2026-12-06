@@ -30,6 +30,8 @@
 #include <grpcpp/grpcpp.h>
 
 #include "task.grpc.pb.h"
+#include "lm/admission_tls.h"
+#include "lm/task_fingerprint.h"
 
 namespace {
 
@@ -40,7 +42,7 @@ void usage() {
                "  lm-bench allocate [-m manager] [-n 次数] [-c client_id] [--policy P]\n"
                "  lm-bench submit [-m manager] [-r 每秒任务数] [-d 秒数] [-s 种子] [-c client_id]\n"
                "                  [--cmd 命令] [--args \"参数\"] [--bytes 输入字节] [--token T]\n"
-               "                  [--timeout 秒] [--csv 文件] [--print] [--policy P]\n"
+               "                  [--timeout 秒] [--csv 文件] [--print] [--policy P] [--admission-tls YAML]\n"
                "                  [--workload 文件] [--host-map worker_addr=值 ...]\n";
 }
 
@@ -179,6 +181,7 @@ struct SubmitOpts {
   std::vector<std::string> args = {"0.2"};
   uint64_t bytes = 1024;
   std::string token;
+  std::shared_ptr<grpc::ChannelCredentials> tls;
   uint32_t timeout_s = 30;
   std::string csv;
   bool print = false;  // 打印每个任务的输出末尾（调试用）
@@ -202,15 +205,20 @@ class Bench {
  public:
   explicit Bench(SubmitOpts o)
       : o_(std::move(o)),
-        sched_(lm::Scheduler::NewStub(grpc::CreateChannel(o_.mgr, grpc::InsecureChannelCredentials()))) {}
+        sched_(lm::Scheduler::NewStub(grpc::CreateChannel(o_.mgr, o_.tls ? o_.tls : grpc::InsecureChannelCredentials()))) {}
 
   int run();
 
  private:
-  lm::WorkerTask::Stub* worker(const std::string& addr) {
+  lm::WorkerTask::Stub* worker(const std::string& addr, const std::string& node) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto& s = workers_[addr];
-    if (!s) s = lm::WorkerTask::NewStub(grpc::CreateChannel(addr, grpc::InsecureChannelCredentials()));
+    auto& s = workers_[addr + "|" + node];
+    if (!s) {
+      grpc::ChannelArguments args;
+      if (o_.tls) args.SetSslTargetNameOverride(node);
+      s = lm::WorkerTask::NewStub(grpc::CreateCustomChannel(
+          addr, o_.tls ? o_.tls : grpc::InsecureChannelCredentials(), args));
+    }
     return s.get();
   }
   void one(int64_t start_ms, int type);
@@ -243,7 +251,25 @@ void Bench::one(int64_t start_ms, int type) {
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count();
   };
   do {
+    lm::TaskReq treq;
+    auto build_task = [&](const std::string& addr) {
+      treq.clear_args();
+      if (tt != nullptr) {
+        const auto hm = o_.host_map.find(addr);
+        const std::string host = hm != o_.host_map.end() ? hm->second : addr_ip(addr);
+        treq.set_command(tt->cmd);
+        for (const auto& a : tt->args) treq.add_args(subst_host(a, host));
+      } else {
+        treq.set_command(o_.cmd);
+        for (const auto& a : o_.args) treq.add_args(a);
+      }
+      treq.set_timeout_s(o_.timeout_s);
+    };
     lm::AllocateReq areq;
+    if (o_.tls) {
+      build_task("");
+      areq.set_task_fingerprint(lm::task_fingerprint(treq));
+    }
     areq.set_client_id(o_.client);
     areq.set_input_bytes(o_.bytes);
     areq.set_kind(rec.kind);
@@ -263,33 +289,28 @@ void Bench::one(int64_t start_ms, int type) {
       ++sec_hits_[rec.addr];
       ++total_hits_[rec.addr];
     }
-    lm::TaskRef ref;
-    ref.set_task_id(rec.task_id);
-    lm::Ack ack;
-    grpc::ClientContext mctx;
-    mctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-    st = sched_->MarkSent(&mctx, ref, &ack);
-    if (!st.ok()) {
-      finish("marksent", st);
-      break;
-    }
-    lm::TaskReq treq;
-    treq.set_task_id(rec.task_id);
-    if (tt != nullptr) {
-      const auto hm = o_.host_map.find(rec.addr);
-      const std::string host = hm != o_.host_map.end() ? hm->second : addr_ip(rec.addr);
-      treq.set_command(tt->cmd);
-      for (const auto& a : tt->args) treq.add_args(subst_host(a, host));
+    if (!aresp.has_ticket()) {
+      if (o_.tls) { finish("allocate", {grpc::StatusCode::FAILED_PRECONDITION, "missing ticket"}); break; }
+      lm::TaskRef ref;
+      ref.set_task_id(rec.task_id);
+      lm::Ack ack;
+      grpc::ClientContext mctx;
+      mctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+      st = sched_->MarkSent(&mctx, ref, &ack);
+      if (!st.ok()) { finish("marksent", st); break; }
+      build_task(rec.addr);
     } else {
-      treq.set_command(o_.cmd);
-      for (const auto& a : o_.args) treq.add_args(a);
+      if (!o_.tls) { finish("allocate", {grpc::StatusCode::FAILED_PRECONDITION, "unexpected ticket"}); break; }
+      *treq.mutable_ticket() = aresp.ticket();
+      treq.set_job_id(aresp.ticket().job_id());
+      treq.set_attempt_id(aresp.ticket().attempt_id());
     }
-    treq.set_timeout_s(o_.timeout_s);
+    treq.set_task_id(rec.task_id);
     lm::TaskResult tres;
     grpc::ClientContext tctx;
     tctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(o_.timeout_s + 5));
     if (!o_.token.empty()) tctx.AddMetadata("authorization", "Bearer " + o_.token);
-    st = worker(rec.addr)->Submit(&tctx, treq, &tres);
+    st = worker(rec.addr, aresp.ticket().node_id())->Submit(&tctx, treq, &tres);
     if (!st.ok()) {
       finish("submit", st);
       break;
@@ -467,6 +488,13 @@ int cmd_submit(int argc, char** argv) {
       for (std::string w; ss >> w;) o.args.push_back(w);
     } else if (a == "--bytes") {
       o.bytes = std::stoull(next());
+    } else if (a == "--admission-tls") {
+      try {
+        o.tls = lm::AdmissionTls::load(lm::Config::load_file(next())).channel();
+      } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 2;
+      }
     } else if (a == "--token") {
       o.token = next();
     } else if (a == "--timeout") {
@@ -491,6 +519,10 @@ int cmd_submit(int argc, char** argv) {
       usage();
       return 2;
     }
+  }
+  if (o.tls && (!o.workload.empty() || !o.host_map.empty() || !o.token.empty())) {
+    std::cerr << "Ticket mode requires fixed commands and arguments, without a legacy token\n";
+    return 2;
   }
   if (!(o.rate > 0) || !(o.duration_s > 0)) {
     usage();

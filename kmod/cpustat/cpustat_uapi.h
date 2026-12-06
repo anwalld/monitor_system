@@ -5,8 +5,8 @@
  * 共享页由模块的 hrtimer 定时刷新，模块是唯一写者。读者按 seq 协议读取：
  *   seq 为奇数表示正在写；读前、读后 seq 相同且为偶数，读到的就是一次完整刷新。
  *
- * ioctl CPUSTAT_SET_INTERVAL 修改刷新周期（微秒，不小于 1000）。多个进程同时修改时
- * 以最后一次为准；任何一个改过周期的文件描述符关闭时，周期恢复为模块加载时的默认值。
+ * ioctl CPUSTAT_SET_INTERVAL 为当前打开文件续租（微秒，不小于 1000）。
+ * 生效周期为未到期租约的最小值；没有活跃租约时回落为模块加载时的默认值。
  */
 #ifndef CPUSTAT_UAPI_H
 #define CPUSTAT_UAPI_H
@@ -25,6 +25,7 @@ typedef uint64_t __u64;
 #define CPUSTAT_DEV_PATH "/dev/cpustat"
 #define CPUSTAT_MIN_INTERVAL_US 1000u
 #define CPUSTAT_DEFAULT_INTERVAL_US 1000000u
+#define CPUSTAT_LEASE_TTL_MS 10000u
 
 struct cpustat_core {
 	__u64 idle_us;   /* get_cpu_idle_time_us 累计值 */

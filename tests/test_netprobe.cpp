@@ -194,8 +194,10 @@ TEST(ProbeState, WrongSourceAndSendFailure) {
   st.on_sent(1, ip("10.0.0.1"), 0);
   EXPECT_FALSE(st.on_reply(1, ip("10.0.0.9"), 5 * kMs));  // 来源不对
   EXPECT_TRUE(st.on_reply(1, ip("10.0.0.1"), 5 * kMs));
-  st.on_send_failed();
+  st.on_send_failed(15 * kMs);
   const auto p = st.take();
+  EXPECT_EQ(p.sample_mono_ns, 15 * kMs);
+  EXPECT_EQ(st.take().sample_mono_ns, 0);
   EXPECT_EQ(p.ok, 1U);
   EXPECT_EQ(p.timeouts, 1U);
   EXPECT_DOUBLE_EQ(p.timeout_rate, 0.5);
@@ -318,7 +320,8 @@ class OneCpu : public CpuSource {
 
 TEST(CollectorNics, WritesNicsInOrderOrNone) {
   SampleRing ring;
-  MetricReaders r{[] { return 0.5; }, [](int64_t) { return 0.1; }, nullptr, [] {
+  MetricReaders r{[] { return 0.5; }, [](int64_t) { return 0.1; }, nullptr,
+                  [](std::vector<ProbePeriod>*) {
                     std::vector<lm::NicStat> v(2);
                     v[0].set_name("ens160");
                     v[1].set_name("ens192");

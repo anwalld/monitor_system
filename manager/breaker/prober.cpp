@@ -17,15 +17,16 @@ void Prober::stop() {
   if (thread_.joinable()) thread_.join();
 }
 
-lm::WorkerTask::Stub* Prober::stub_for(const std::string& addr) {
-  auto& s = stubs_[addr];
+lm::WorkerTask::Stub* Prober::stub_for(const std::string& addr, const std::string& node) {
+  auto& s = stubs_[addr + "|" + node];
   if (!s) {
     grpc::ChannelArguments args;
     args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, 500);
     args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 500);
     args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
+    if (credentials_) args.SetSslTargetNameOverride(node);
     s = lm::WorkerTask::NewStub(
-        grpc::CreateCustomChannel(addr, grpc::InsecureChannelCredentials(), args));
+        grpc::CreateCustomChannel(addr, credentials_ ? credentials_ : grpc::InsecureChannelCredentials(), args));
   }
   return s.get();
 }
@@ -51,7 +52,7 @@ void Prober::probe_round() {
     c->seq = ++seq_;
     c->req.set_seq(c->seq);
     c->ctx.set_deadline(deadline);
-    c->reader = stub_for(addr)->AsyncProbe(&c->ctx, c->req, &cq);
+    c->reader = stub_for(addr, id)->AsyncProbe(&c->ctx, c->req, &cq);
     c->reader->Finish(&c->resp, &c->status, c.get());
     calls.push_back(std::move(c));
   }

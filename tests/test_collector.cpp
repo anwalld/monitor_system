@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -34,6 +37,71 @@ class FakeCpu : public CpuSource {
   int ncpu_;
   uint64_t n_ = 0;
 };
+
+TEST(Collector, EdgeTelemetryPreservesOriginalAgesAndValidity) {
+  char dir[] = "edge-collector-test-XXXXXX";
+  ASSERT_NE(::mkdtemp(dir), nullptr);
+  const std::string path = std::string(dir) + "/telemetry";
+  struct Cleanup {
+    const std::string& path;
+    const char* dir;
+    ~Cleanup() { ::unlink(path.c_str()); ::rmdir(dir); }
+  } cleanup{path, dir};
+  auto cpu = std::make_unique<FakeCpu>(2);
+  auto* source = cpu.get();
+  SampleRing ring;
+  bool source_fails = false;
+  MetricReaders readers{
+      [&]() -> std::optional<double> { return source_fails ? std::nullopt : std::optional(0.6); },
+      {},
+      [&] {
+        RunqResult result;
+        result.status = source_fails ? RunqResult::kFailed : RunqResult::kOk;
+        result.stats.samples = 5;
+        result.stats.p99_us = 12;
+        result.sample_mono_ns = 50;
+        return result;
+      },
+      [&](std::vector<ProbePeriod>* periods) {
+        std::vector<lm::NicStat> nic(1);
+        nic[0].set_name("eth0");
+        nic[0].set_retrans_rate(0.2);
+        if (periods) {
+          periods->resize(1);
+          if (!source_fails) (*periods)[0] = {0.75, 0.2, 0.5, 1, 1, 60};
+        }
+        return nic;
+      }};
+  Collector c("w1", std::move(cpu), std::move(readers), ring, std::chrono::milliseconds(1000), path);
+  EXPECT_FALSE(c.collect_once());
+  ASSERT_TRUE(c.collect_once());
+  lm::EdgeTelemetryReader reader;
+  ASSERT_TRUE(reader.refresh(path));
+  lm_edge_telemetry_shm first{};
+  ASSERT_TRUE(reader.read(first));
+  EXPECT_EQ(first.valid_mask, LM_TELEMETRY_VALID_CPU_MEM | LM_TELEMETRY_VALID_RUNQLAT |
+                                   LM_TELEMETRY_VALID_NIC(0));
+  EXPECT_GT(first.cpu_sample_mono_ns, 0U);
+  EXPECT_EQ(first.cpu_busy_ppm, 500000U);
+  EXPECT_EQ(first.mem_avail_ppm, 600000U);
+  EXPECT_EQ(first.runq_sample_mono_ns, 50U);
+  EXPECT_EQ(first.runq_window_count, 5U);
+  EXPECT_EQ(first.nics[0].sample_mono_ns, 60U);
+  EXPECT_EQ(first.nics[0].rtt_us, 750U);
+  EXPECT_EQ(first.nics[0].timeout_ppm, 500000U);
+  EXPECT_EQ(first.nics[0].window_count, 2U);
+  EXPECT_EQ(first.nics[0].valid_mask, LM_TELEMETRY_NIC_VALID_RTT | LM_TELEMETRY_NIC_VALID_TIMEOUT);
+
+  source_fails = true;
+  source->repeat_next = true;
+  ASSERT_TRUE(c.collect_once());
+  lm_edge_telemetry_shm repeated{};
+  ASSERT_TRUE(reader.read(repeated));
+  EXPECT_NE(repeated.seq, first.seq);
+  EXPECT_EQ(repeated.cpu_sample_mono_ns, first.cpu_sample_mono_ns);
+  EXPECT_EQ(repeated.runq_sample_mono_ns, first.runq_sample_mono_ns);
+  EXPECT_EQ(repeated.nics[0].sample_mono_ns, first.nics[0].sample_mono_ns);
+}
 
 TEST(Collector, FirstCollectIsBaselineThenSamples) {
   SampleRing ring;

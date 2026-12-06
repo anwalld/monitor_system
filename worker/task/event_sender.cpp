@@ -41,6 +41,14 @@ void EventSender::stop() {
 void EventSender::enqueue(lm::TaskEvent e) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (opt_.worker_incarnation != 0) {
+      e.set_worker_incarnation(opt_.worker_incarnation);
+      e.set_event_seq(next_seq_++);
+    }
+    if (opt_.capacity == 0) {
+      dropped_full_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     if (q_.size() >= opt_.capacity) {
       q_.pop_front();
       dropped_full_.fetch_add(1, std::memory_order_relaxed);
@@ -48,6 +56,11 @@ void EventSender::enqueue(lm::TaskEvent e) {
     q_.push_back(std::move(e));
   }
   cv_.notify_one();
+}
+
+uint64_t EventSender::last_enqueued_seq() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return next_seq_ - 1;
 }
 
 std::size_t EventSender::queued() const {
@@ -91,7 +104,10 @@ void EventSender::run() {
       q_.pop_front();
       stopping = stopping_;
     }
-    send_with_retry(e, !stopping);
+    if (send_with_retry(e, !stopping) && e.event_seq() != 0 &&
+        e.event_seq() == contiguous_.load() + 1) {
+      contiguous_.store(e.event_seq());
+    }
   }
 }
 
