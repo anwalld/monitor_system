@@ -30,7 +30,7 @@ Worker 每秒采集节点指标，Manager 给每台节点打分，把每个任�
 | 🌐 **多网卡链路质量** | 每块网卡用绑定该网卡的原始 ICMP socket 每 200 ms 探测，加上按网卡归类的 TCP 重传率和流量；netem 弱网只让对应网卡变差 |
 | 🎯 **概率调度** | 分数 × 在途降权 × 超时衰减 × 慢启动，按权重加权抽样，避免羊群效应；客户端 `Allocate` 拿到地址后直连 Worker，任务数据不经过 Manager |
 | 🛡️ **熔断式状态机** | 慢启动 → 正常 → 剔除 / 急救。急救每 1 ms 一条探测，最长 10 秒，反复急救指数退避；进程停止 2.7 秒剔除 |
-| 📊 **实时看板** | Vue 3 + ECharts，WebSocket 推送；断线退避重连，按事件 id 补发、去重，Manager 重启后事件不丢不重 |
+| 📊 **实时看板** | Vue 3 + ECharts，WebSocket 推送，遵循 Apple HIG 规范（自适应系统明暗模式、可折叠侧边栏与调度权重分布带、全量无障碍支持）；断线退避重连，按事件 id 补发、去重，Manager 重启后事件不丢不重 |
 | 🤖 **AI 旁路** | 稳健 z 分数检测 + LLM 结构化诊断（JSON schema 校验）；六个只读工具的运维问答，同时是 MCP server；日报数字由代码计算，LLM 只写正文并逐个核对 |
 | 🧪 **可验证** | GoogleTest 单元测试与 Redis/MySQL 集成测试、ThreadSanitizer 构建、pytest、GitHub Actions CI、故障注入评估脚本、四组对照实验 |
 
@@ -49,7 +49,7 @@ Worker 每秒采集节点指标，Manager 给每台节点打分，把每个任�
 - **Worker**（C++）：采集线程每秒出一条样本（CPU 来自 `/dev/cpustat`，调度延迟来自 eBPF，内存、磁盘来自 `/proc`，网卡来自原始 socket 与 Netlink），经环形缓冲交给上报线程；可选的任务服务用 `posix_spawn` 执行白名单命令，子进程不继承 Worker 的能力。
 - **Manager**（C++）：接收上报、维护节点表，100 ms 主循环打分、剔除、推进状态机；`Scheduler` 服务负责分配和在途任务账；热数据写 Redis，冷数据由独立线程写 MySQL，看板接口基于 Drogon。
 - **AI 服务**（Python）：只读 Redis 和 MySQL，写诊断和日报；负载预测经 `Advisor` 接口推给 Manager（默认关闭）。
-- **看板**（Vue 3）：总览、节点详情、事件、诊断、问答、日报、设置，由 Nginx 统一入口。
+- **看板**（Vue 3）：总览、节点详情、事件、诊断、运维问答、运行日报、设置，按 Apple HIG 规范设计（可折叠侧边栏 `⌘\` / `Ctrl+\`、窄屏抽屉、自适应系统明暗主题与无障碍对比度），由 Nginx 统一入口。
 
 调度链路上只有 Worker 和 Manager 两方，Redis、MySQL、AI 任何一个挂掉都不影响分配。
 
@@ -301,7 +301,7 @@ common/       环形缓冲、seqlock 读端、配置、日志
 worker/       collector/  reporter/  netprobe/  task/  bench/
 manager/      ingest/  scoring/  inflight/  breaker/  api/  storage/  scheduler_loop
 ai/           AI 服务（FastAPI）：检测、诊断、问答工具、负载预测、日报、MCP server
-web/          Vue 3 + Vite + ECharts 看板
+web/          Vue 3 + Vite + ECharts 看板（Apple HIG 风格，自适应明暗与无障碍）
 experiments/  压测客户端 lm-bench、故障注入与评估脚本、对照实验
 tests/        GoogleTest 单元测试与 Redis、MySQL 集成测试
 deploy/       docker-compose、MySQL 表结构、策略路由与自检脚本、systemd、安装脚本
