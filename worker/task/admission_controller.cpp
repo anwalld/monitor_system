@@ -106,6 +106,7 @@ void AdmissionController::restore() {
       auto& value = attempts_[key];
       value = {r.identity(), r.fingerprint(), r.task_id(), r.state()};
       value.state.set_state(AttemptQueryResp::FROZEN);
+      active_attempts_[key] = AdmissionSnapshot::Member::FROZEN;
       ++occupied_;
     } else if (it != attempts_.end() && it->second.state.state() == AttemptQueryResp::FROZEN &&
                (r.state().state() == AttemptQueryResp::SUCCEEDED ||
@@ -113,6 +114,7 @@ void AdmissionController::restore() {
                r.state().result().task_id() == r.task_id() && it->second.task_id == r.task_id() &&
                it->second.identity == r.identity() && it->second.fingerprint == r.fingerprint()) {
       it->second.state = r.state();
+      active_attempts_.erase(key);
       --occupied_;
     } else {
       throw std::runtime_error("invalid ledger transition");
@@ -189,6 +191,7 @@ grpc::Status AdmissionController::accept(const TaskReq& req, const std::string& 
     return {Code::UNAVAILABLE, "ACCEPT was not confirmed durable"};
   }
   attempts_.emplace(key, std::move(value));
+  active_attempts_[key] = AdmissionSnapshot::Member::RUNNING;
   leases_.erase(it);
   ++occupied_;
   *start = true;
@@ -208,9 +211,11 @@ grpc::Status AdmissionController::complete(const TaskReq& req, const TaskResult&
   if (!healthy_ || !append(key, terminal)) {
     healthy_ = false;
     it->second.state.set_state(AttemptQueryResp::FROZEN);
+    active_attempts_[key] = AdmissionSnapshot::Member::FROZEN;
     return {Code::UNAVAILABLE, "terminal record was not confirmed durable"};
   }
   it->second = std::move(terminal);
+  active_attempts_.erase(key);
   --occupied_;
   return grpc::Status::OK;
 }
@@ -240,9 +245,8 @@ AdmissionSnapshot AdmissionController::snapshot(Clock::time_point now) const {
   for (const auto& [key, lease] : leases_) {
     if (now < lease.deadline) add(key, AdmissionSnapshot::Member::RESERVED);
   }
-  for (const auto& [key, attempt] : attempts_) {
-    if (attempt.state.state() == AttemptQueryResp::RUNNING) add(key, AdmissionSnapshot::Member::RUNNING);
-    if (attempt.state.state() == AttemptQueryResp::FROZEN) add(key, AdmissionSnapshot::Member::FROZEN);
+  for (const auto& [key, state] : active_attempts_) {
+    add(key, state);
   }
   return out;
 }

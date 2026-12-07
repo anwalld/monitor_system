@@ -25,6 +25,8 @@ CREATE TABLE node_metrics_5m (
   net_retrans_rate FLOAT,
   score_avg        FLOAT,
   samples          INT,
+  net_samples      INT NOT NULL DEFAULT 0,
+  last_batch_id    VARCHAR(64) NOT NULL DEFAULT '',
   PRIMARY KEY (node_id, bucket_start)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

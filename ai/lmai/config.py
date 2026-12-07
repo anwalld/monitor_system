@@ -94,6 +94,10 @@ class PredictCfg:
     eval_window_s: float = 3600      # 在线 MAE 窗口
     manager_addr: str = "127.0.0.1:50051"
     rpc_timeout_s: float = 2
+    tls_ca: str = ""
+    tls_cert: str = ""
+    tls_key: str = ""
+    tls_server_name: str = ""
 
 
 @dataclass
@@ -197,6 +201,13 @@ def from_dict(raw: dict[str, Any], env: dict[str, str] | None = None) -> Config:
 
     # 环境变量覆盖
     c.predict.manager_addr = env.get("LM_MANAGER_ADDR", c.predict.manager_addr)
+    c.predict.tls_ca = env.get("LM_PREDICT_TLS_CA", c.predict.tls_ca)
+    c.predict.tls_cert = env.get("LM_PREDICT_TLS_CERT", c.predict.tls_cert)
+    c.predict.tls_key = env.get("LM_PREDICT_TLS_KEY", c.predict.tls_key)
+    c.predict.tls_server_name = env.get("LM_PREDICT_TLS_SERVER_NAME", c.predict.tls_server_name)
+    tls_fields = [c.predict.tls_ca, c.predict.tls_cert, c.predict.tls_key]
+    if any(tls_fields) and not all(tls_fields):
+        raise ValueError("predict TLS 配置不完整：tls_ca、tls_cert、tls_key 必须同时提供")
     c.redis_uri = env.get("LM_REDIS_URI", c.redis_uri)
     c.redis_password = env.get("LM_REDIS_PASSWORD", c.redis_password)
     c.key_prefix = env.get("LM_AI_KEY_PREFIX", c.key_prefix)

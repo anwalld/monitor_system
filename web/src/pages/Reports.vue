@@ -1,7 +1,7 @@
 <script setup>
 // 日报（M9）：日期列表 + Markdown 正文（LLM 写的或数字表格）+ 按 stats 渲染的数字表格。
 import { computed, onMounted, ref } from "vue";
-import { marked } from "marked";
+import { Marked } from "marked";
 import { api, aiDown } from "../live.js";
 import { datetime, llmReason } from "../fmt.js";
 import Icon from "../components/Icon.vue";
@@ -13,7 +13,83 @@ const err = ref("");
 const down = ref(false);
 const busy = ref(false);
 
-marked.use({ renderer: { html: () => "" } }); // 不直通 HTML
+const ALLOWED_LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const ALLOWED_IMG_PROTOCOLS = new Set(["http:", "https:"]);
+const ALLOWED_TAGS = new Set([
+  "A", "BLOCKQUOTE", "BR", "CODE", "DEL", "EM", "H1", "H2", "H3", "H4", "H5", "H6",
+  "HR", "IMG", "LI", "OL", "P", "PRE", "STRONG", "TABLE", "TBODY", "TD", "TH", "THEAD", "TR", "UL",
+]);
+
+function isSafeUrl(raw, allowedProtocols) {
+  if (!raw || typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("#") || (trimmed.startsWith("/") && !trimmed.startsWith("//"))) return true;
+  try {
+    const parsed = new URL(trimmed, "https://example.invalid");
+    return allowedProtocols.has(parsed.protocol.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeHtml(dirty) {
+  if (typeof DOMParser === "undefined") return "";
+  const doc = new DOMParser().parseFromString(dirty, "text/html");
+  const cleanNode = (node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const tag = child.tagName.toUpperCase();
+        if (!ALLOWED_TAGS.has(tag)) {
+          child.remove();
+          continue;
+        }
+        for (const attr of Array.from(child.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith("on") || name === "style") {
+            child.removeAttribute(attr.name);
+            continue;
+          }
+          if (tag === "A" && name === "href") {
+            if (!isSafeUrl(attr.value, ALLOWED_LINK_PROTOCOLS)) child.removeAttribute(attr.name);
+          } else if (tag === "IMG" && name === "src") {
+            if (!isSafeUrl(attr.value, ALLOWED_IMG_PROTOCOLS)) child.removeAttribute(attr.name);
+          } else if (!["title", "alt", "rel", "target", "align"].includes(name)) {
+            child.removeAttribute(attr.name);
+          }
+        }
+        if (tag === "A" && child.hasAttribute("href")) {
+          child.setAttribute("rel", "noopener noreferrer");
+        }
+        cleanNode(child);
+      } else if (child.nodeType !== Node.TEXT_NODE) {
+        child.remove();
+      }
+    }
+  };
+  cleanNode(doc.body);
+  return doc.body.innerHTML;
+}
+
+const safeMarked = new Marked({
+  renderer: {
+    html() {
+      return "";
+    },
+    link({ href, title, tokens }) {
+      const text = this.parser.parseInline(tokens);
+      if (!isSafeUrl(href, ALLOWED_LINK_PROTOCOLS)) return text;
+      const t = title ? ` title="${title.replace(/"/g, "&quot;")}"` : "";
+      return `<a href="${href.replace(/"/g, "&quot;")}"${t} rel="noopener noreferrer">${text}</a>`;
+    },
+    image({ href, title, text }) {
+      if (!isSafeUrl(href, ALLOWED_IMG_PROTOCOLS)) return text || "";
+      const t = title ? ` title="${title.replace(/"/g, "&quot;")}"` : "";
+      const a = (text || "").replace(/"/g, "&quot;");
+      return `<img src="${href.replace(/"/g, "&quot;")}" alt="${a}"${t} />`;
+    },
+  },
+});
 
 async function loadList() {
   try {
@@ -58,7 +134,7 @@ const yesterday = () => {
 };
 
 const pick = ref(yesterday());
-const html = computed(() => (rep.value ? marked.parse(rep.value.markdown || "") : ""));
+const html = computed(() => (rep.value ? sanitizeHtml(safeMarked.parse(rep.value.markdown || "")) : ""));
 const st = computed(() => rep.value?.stats || {});
 const sourceText = computed(() => {
   const r = st.value.llm;

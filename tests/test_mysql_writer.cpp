@@ -146,7 +146,7 @@ TEST_F(MysqlWriterTest, FourTables) {
   EXPECT_EQ(r[2][1], "done");  // x：timeout → done
   EXPECT_EQ(r[2][7], "2027-01-15 08:05:01.000");
 
-  // 退出：未结束的桶也写出；同一桶再写一次覆盖而不重复
+  // 退出：未结束的桶也写出；同一桶后续重启再写入时按样本数加权合并，不覆盖先前样本
   w.flush(kBase + 308 * S, 0, true);
   r = q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1' ORDER BY bucket_start");
   ASSERT_EQ(r.size(), 2U);
@@ -155,7 +155,7 @@ TEST_F(MysqlWriterTest, FourTables) {
   w.flush(kBase + 309 * S, 0, true);
   r = q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1' ORDER BY bucket_start");
   ASSERT_EQ(r.size(), 2U);
-  EXPECT_EQ(r[1][0], "2");
+  EXPECT_EQ(r[1][0], "3");
 }
 
 TEST_F(MysqlWriterTest, LostConnectionKeepsBatchForRetry) {
@@ -213,6 +213,82 @@ TEST_F(MysqlWriterTest, ThreadWritesAndUnreachableDoesNotBlock) {
   w2.stop();
   EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(3));
   EXPECT_EQ(w2.rows_written(), 0U);
+}
+
+TEST_F(MysqlWriterTest, MetricsBatchIdempotentAndNetWeightedMerge) {
+  MysqlQueue mq(64);
+  MysqlWriter w(mq, opt_);
+  // 触发列检查，确保旧表也能自动补齐 net_samples / last_batch_id
+  w.consume({NodeRow{p_ + "wm", "10.0.0.2:50052", 4, kBase}});
+  w.flush(kBase, 0, false);
+
+  // 批 1：100 样本，1 有效网络样本（RTT 10ms）
+  MetricsRow b1;
+  b1.node_id = p_ + "wm";
+  b1.bucket_start_ms = kBase;
+  b1.cpu_avg = 0.2;
+  b1.cpu_max = 0.4;
+  b1.mem_avail_min = 0.6;
+  b1.net_rtt_avg_ms = 10.0;
+  b1.net_timeout_rate = 0.0;
+  b1.net_retrans_rate = 0.0;
+  b1.score_avg = 0.8;
+  b1.samples = 100;
+  b1.net_samples = 1;
+  b1.batch_id = p_ + "batch-1";
+
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b1}))) << db_->error();
+  // 同一批次重复写入（模拟断线重试）必须完全幂等
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b1}))) << db_->error();
+  auto r = q("SELECT samples, net_samples, ROUND(net_rtt_avg_ms, 3) FROM node_metrics_5m "
+             "WHERE node_id='" + p_ + "wm' AND bucket_start='2027-01-15 08:00:00'");
+  ASSERT_EQ(r.size(), 1U);
+  EXPECT_EQ(r[0][0], "100");
+  EXPECT_EQ(r[0][1], "1");
+  EXPECT_EQ(r[0][2], "10");
+
+  // 批 2：10 样本，10 有效网络样本（RTT 20ms）-> 按 net_samples 加权应为 (10*1+20*10)/11 ≈ 19.091
+  MetricsRow b2 = b1;
+  b2.cpu_avg = 0.8;
+  b2.cpu_max = 0.9;
+  b2.mem_avail_min = 0.5;
+  b2.net_rtt_avg_ms = 20.0;
+  b2.samples = 10;
+  b2.net_samples = 10;
+  b2.batch_id = p_ + "batch-2";
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b2}))) << db_->error();
+  // 批 2 重试同样幂等
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b2}))) << db_->error();
+  r = q("SELECT samples, net_samples, ROUND(net_rtt_avg_ms, 3), ROUND(cpu_max, 3), ROUND(mem_avail_min, 3) "
+        "FROM node_metrics_5m WHERE node_id='" + p_ + "wm' AND bucket_start='2027-01-15 08:00:00'");
+  ASSERT_EQ(r.size(), 1U);
+  EXPECT_EQ(r[0][0], "110");
+  EXPECT_EQ(r[0][1], "11");
+  EXPECT_NEAR(std::stod(r[0][2]), 210.0 / 11.0, 0.01);
+  EXPECT_EQ(r[0][3], "0.9");
+  EXPECT_EQ(r[0][4], "0.5");
+
+  // 全无有效网络样本的跨批合并仍为 NULL
+  MetricsRow n1;
+  n1.node_id = p_ + "wm";
+  n1.bucket_start_ms = kBase + 300 * S;
+  n1.cpu_avg = 0.3;
+  n1.cpu_max = 0.3;
+  n1.mem_avail_min = 0.7;
+  n1.score_avg = 0.7;
+  n1.samples = 5;
+  n1.net_samples = 0;
+  n1.batch_id = p_ + "nonet-1";
+  MetricsRow n2 = n1;
+  n2.batch_id = p_ + "nonet-2";
+  ASSERT_TRUE(db_->exec(w.sql_metrics({n1}))) << db_->error();
+  ASSERT_TRUE(db_->exec(w.sql_metrics({n2}))) << db_->error();
+  r = q("SELECT samples, net_samples, net_rtt_avg_ms IS NULL FROM node_metrics_5m "
+        "WHERE node_id='" + p_ + "wm' AND bucket_start='2027-01-15 08:05:00'");
+  ASSERT_EQ(r.size(), 1U);
+  EXPECT_EQ(r[0][0], "10");
+  EXPECT_EQ(r[0][1], "0");
+  EXPECT_EQ(r[0][2], "1");
 }
 
 }  // namespace

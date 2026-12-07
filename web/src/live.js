@@ -120,13 +120,14 @@ export function reconnectNow() {
 }
 
 // REST。出错时抛出的 Error 带 status（网络错误为 0）和服务端的 detail
-export async function api(path, { method = "GET", body } = {}) {
+export async function api(path, { method = "GET", body, signal } = {}) {
   const headers = live.token ? { Authorization: `Bearer ${live.token}` } : {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let r;
   try {
-    r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
   } catch (e) {
+    if (e?.name === "AbortError") throw Object.assign(new Error("aborted"), { status: 0, aborted: true });
     throw Object.assign(new Error(`网络错误：${e.message}`), { status: 0 });
   }
   if (r.status === 401) {

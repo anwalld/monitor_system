@@ -26,10 +26,16 @@ namespace lm::manager {
 class TicketOccupancy {
  public:
   using Key = std::pair<std::string, uint64_t>;
-  bool reconcile(const AdmissionSnapshot& s);
+  struct TrackedTask {
+    Key key;
+    std::string task_id;
+  };
+  bool reconcile(const AdmissionSnapshot& s, std::vector<TrackedTask>* vanished_tasks = nullptr);
   bool event(uint64_t incarnation, uint64_t sequence);
-  bool reserve(const Key& key);
+  bool reserve(const Key& key, std::string task_id = {});
   void finish(const Key& key, bool issued, bool definite);
+  void settle_task(const Key& key) { tracked_tasks_.erase(key); }
+  void settle_task_by_id(const std::string& task_id);
   size_t used() const;
   bool contains(const Key& k) const { return members_.count(k) || reservations_.count(k); }
   uint64_t fence() const { return fence_; }
@@ -44,8 +50,9 @@ class TicketOccupancy {
   std::set<uint64_t> retired_;
   std::set<Key> members_;
   enum class Reservation { InFlight, Issued, Unknown };
-  struct Pending { Reservation state; uint64_t fence; };
+  struct Pending { Reservation state; uint64_t fence; std::string task_id; };
   std::map<Key, Pending> reservations_;
+  std::map<Key, std::string> tracked_tasks_;
 };
 
 

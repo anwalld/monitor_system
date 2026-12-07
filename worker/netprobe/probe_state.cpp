@@ -18,10 +18,15 @@ bool ProbeState::on_reply(uint16_t seq, uint32_t src, int64_t recv_ns) {
   for (auto it = pending_.begin(); it != pending_.end(); ++it) {
     if (it->seq != seq) continue;
     if (it->target != src) return false;  // 序列号对得上但来源不对：不认
-    const double ms = static_cast<double>(std::max<int64_t>(0, recv_ns - it->sent_ns)) / 1e6;
+    const int64_t elapsed_ns = recv_ns - it->sent_ns;
     pending_.erase(it);
-    ++ok_;
     sample_mono_ns_ = std::max(sample_mono_ns_, recv_ns);
+    if (elapsed_ns > timeout_ns_) {
+      ++timeouts_;
+      return false;  // 超期回包按超时结算一次，不再计成功
+    }
+    const double ms = static_cast<double>(std::max<int64_t>(0, elapsed_ns)) / 1e6;
+    ++ok_;
     sum_ms_ += ms;
     sumsq_ms_ += ms * ms;
     return true;

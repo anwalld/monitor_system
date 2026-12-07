@@ -178,6 +178,19 @@ TEST(ProbeState, UnreachableTargetIsAllTimeouts) {
   EXPECT_EQ(p.jitter_ms, 0.0);
 }
 
+TEST(ProbeState, ExpiredReplyCountsOnceAsTimeout) {
+  ProbeState st(1000 * kMs);
+  const uint32_t t = ip("10.0.0.1");
+  st.on_sent(7, t, 0);
+  EXPECT_FALSE(st.on_reply(7, t, 1050 * kMs));
+  EXPECT_EQ(st.pending(), 0U);
+  EXPECT_EQ(st.expire(2000 * kMs), 0);
+  const auto p = st.take();
+  EXPECT_EQ(p.ok, 0U);
+  EXPECT_EQ(p.timeouts, 1U);
+  EXPECT_NEAR(p.timeout_rate, 1.0, 1e-12);
+}
+
 TEST(ProbeState, LateReplyCountedOnceAsTimeout) {
   ProbeState st(1000 * kMs);
   const uint32_t t = ip("10.0.0.1");

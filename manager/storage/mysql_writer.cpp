@@ -77,7 +77,8 @@ void MysqlWriter::consume(std::vector<MysqlItem> items) {
 std::string MysqlWriter::sql_metrics(const std::vector<MetricsRow>& rows) const {
   std::string sql =
       "INSERT INTO node_metrics_5m (node_id, bucket_start, cpu_avg, cpu_max, runq_p99_max_us, "
-      "mem_avail_min, net_rtt_avg_ms, net_timeout_rate, net_retrans_rate, score_avg, samples) VALUES ";
+      "mem_avail_min, net_rtt_avg_ms, net_timeout_rate, net_retrans_rate, score_avg, samples, "
+      "net_samples, last_batch_id) VALUES ";
   bool first = true;
   for (const auto& r : rows) {
     if (!first) sql += ',';
@@ -86,13 +87,30 @@ std::string MysqlWriter::sql_metrics(const std::vector<MetricsRow>& rows) const 
            sql_num(r.cpu_avg) + "," + sql_num(r.cpu_max) + "," + num_or_null(r.runq_p99_max_us) +
            "," + sql_num(r.mem_avail_min) + "," + num_or_null(r.net_rtt_avg_ms) + "," +
            num_or_null(r.net_timeout_rate) + "," + num_or_null(r.net_retrans_rate) + "," +
-           sql_num(r.score_avg) + "," + std::to_string(r.samples) + ")";
+           sql_num(r.score_avg) + "," + std::to_string(r.samples) + "," +
+           std::to_string(r.net_samples) + "," + db_.quote(r.batch_id) + ")";
   }
+  const std::string same = "last_batch_id=VALUES(last_batch_id) AND VALUES(last_batch_id)<>''";
+  auto net_merge = [&](const char* col) {
+    const std::string c(col);
+    return c + "=IF(" + same + "," + c + ",IF(net_samples+VALUES(net_samples)=0,NULL,"
+           "(COALESCE(" + c + ",0)*net_samples+COALESCE(VALUES(" + c + "),0)*VALUES(net_samples))"
+           "/(net_samples+VALUES(net_samples))))";
+  };
   sql +=
-      " ON DUPLICATE KEY UPDATE cpu_avg=VALUES(cpu_avg), cpu_max=VALUES(cpu_max), "
-      "runq_p99_max_us=VALUES(runq_p99_max_us), mem_avail_min=VALUES(mem_avail_min), "
-      "net_rtt_avg_ms=VALUES(net_rtt_avg_ms), net_timeout_rate=VALUES(net_timeout_rate), "
-      "net_retrans_rate=VALUES(net_retrans_rate), score_avg=VALUES(score_avg), samples=VALUES(samples)";
+      " ON DUPLICATE KEY UPDATE "
+      "cpu_avg=IF(" + same + ",cpu_avg,(cpu_avg*samples+VALUES(cpu_avg)*VALUES(samples))/NULLIF(samples+VALUES(samples),0)), "
+      "cpu_max=IF(" + same + ",cpu_max,GREATEST(cpu_max,VALUES(cpu_max))), "
+      "runq_p99_max_us=IF(" + same + ",runq_p99_max_us,IF(runq_p99_max_us IS NULL,VALUES(runq_p99_max_us),"
+      "IF(VALUES(runq_p99_max_us) IS NULL,runq_p99_max_us,GREATEST(runq_p99_max_us,VALUES(runq_p99_max_us))))), "
+      "mem_avail_min=IF(" + same + ",mem_avail_min,LEAST(mem_avail_min,VALUES(mem_avail_min))), " +
+      net_merge("net_rtt_avg_ms") + ", " +
+      net_merge("net_timeout_rate") + ", " +
+      net_merge("net_retrans_rate") + ", "
+      "score_avg=IF(" + same + ",score_avg,(score_avg*samples+VALUES(score_avg)*VALUES(samples))/NULLIF(samples+VALUES(samples),0)), "
+      "samples=IF(" + same + ",samples,samples+VALUES(samples)), "
+      "net_samples=IF(" + same + ",net_samples,net_samples+VALUES(net_samples)), "
+      "last_batch_id=VALUES(last_batch_id)";
   return sql;
 }
 
@@ -183,6 +201,23 @@ bool MysqlWriter::exec(const char* what, const std::string& sql, std::size_t row
   return false;
 }
 
+void MysqlWriter::ensure_metrics_columns() {
+  if (schema_checked_) return;
+  auto has_col = [&](const char* col) {
+    auto r = db_.query(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+        "AND TABLE_NAME='node_metrics_5m' AND COLUMN_NAME='" + std::string(col) + "'");
+    return r && !r->empty() && !(*r)[0].empty() && (*r)[0][0] != "0";
+  };
+  if (!has_col("net_samples")) {
+    db_.exec("ALTER TABLE node_metrics_5m ADD COLUMN net_samples INT NOT NULL DEFAULT 0");
+  }
+  if (!has_col("last_batch_id")) {
+    db_.exec("ALTER TABLE node_metrics_5m ADD COLUMN last_batch_id VARCHAR(64) NOT NULL DEFAULT ''");
+  }
+  schema_checked_ = true;
+}
+
 void MysqlWriter::flush(int64_t now_wall_ms, int64_t now_mono_ms, bool all) {
   if (!opt_.db.enabled) {
     agg_.take_all();
@@ -204,6 +239,7 @@ void MysqlWriter::flush(int64_t now_wall_ms, int64_t now_mono_ms, bool all) {
     // 不可用时任务与事件缓冲按上限保留，聚合桶留在内存里等恢复
     return;
   }
+  ensure_metrics_columns();
   // 写失败时：连接已断开（db_.connected() 为假）就把这一批放回缓冲，重连后再写；
   // 连接还在说明是语句本身的错误，丢弃并计数，避免一条坏数据反复重试。
   auto lost = [this] { return !db_.connected(); };

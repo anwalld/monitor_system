@@ -173,9 +173,22 @@ SelectResult NodeTable::allocate(int64_t now_mono_ms, double u, const std::strin
   return r;
 }
 
-bool NodeTable::reconcile_ticket(const AdmissionSnapshot& s) {
+bool NodeTable::reconcile_ticket(const AdmissionSnapshot& s,
+                                 std::vector<TicketOccupancy::TrackedTask>* vanished_tasks) {
   std::lock_guard<std::mutex> lk(mu_);
-  return tickets_[s.node_id()].reconcile(s);
+  return tickets_[s.node_id()].reconcile(s, vanished_tasks);
+}
+
+void NodeTable::settle_ticket_task(const std::string& node_id, const TicketOccupancy::Key& key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = tickets_.find(node_id);
+  if (it != tickets_.end()) it->second.settle_task(key);
+}
+
+void NodeTable::settle_ticket_task_id(const std::string& node_id, const std::string& task_id) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = tickets_.find(node_id);
+  if (it != tickets_.end()) it->second.settle_task_by_id(task_id);
 }
 
 bool NodeTable::ticket_event(const std::string& id, uint64_t incarnation, uint64_t sequence) {
@@ -184,7 +197,8 @@ bool NodeTable::ticket_event(const std::string& id, uint64_t incarnation, uint64
   return t != tickets_.end() && t->second.event(incarnation, sequence);
 }
 
-SelectResult NodeTable::reserve_ticket(int64_t now, double u, const TicketOccupancy::Key& key) {
+SelectResult NodeTable::reserve_ticket(int64_t now, double u, const TicketOccupancy::Key& key,
+                                       const std::string& task_id) {
   std::lock_guard<std::mutex> lk(mu_);
   for (const auto& t : tickets_) {
     if (t.second.contains(key)) return {};
@@ -192,7 +206,7 @@ SelectResult NodeTable::reserve_ticket(int64_t now, double u, const TicketOccupa
   auto r = select_locked(now, u, true);
   if (r.pick) {
     auto& t = tickets_.at(r.pick->node_id);
-    if (!t.reserve(key)) return {};
+    if (!t.reserve(key, task_id)) return {};
     r.pick->incarnation = t.incarnation();
     r.pick->snapshot_fence = t.fence();
   }

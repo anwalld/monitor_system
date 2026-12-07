@@ -12,18 +12,32 @@ const events = ref([]);
 const err = ref("");
 const node = computed(() => live.nodes.find((n) => n.id === props.id));
 
+let epoch = 0;
+let controller = null;
+let diagTimer = null;
+
 async function loadSeries() {
+  const targetId = props.id;
+  const reqEpoch = epoch;
+  const signal = controller?.signal;
   try {
-    points.value = (await api(`/api/nodes/${encodeURIComponent(props.id)}/series?minutes=60&step_s=5`)).points;
+    const res = await api(`/api/nodes/${encodeURIComponent(targetId)}/series?minutes=60&step_s=5`, { signal });
+    if (reqEpoch !== epoch || props.id !== targetId) return;
+    points.value = res.points;
     err.value = "";
   } catch (e) {
+    if (e?.aborted || reqEpoch !== epoch || props.id !== targetId) return;
     err.value = `曲线加载失败：${e.message}`;
   }
 }
 
 async function loadEvents() {
+  const targetId = props.id;
+  const reqEpoch = epoch;
+  const signal = controller?.signal;
   try {
-    const got = (await api(`/api/nodes/${encodeURIComponent(props.id)}/events?limit=100`)).events;
+    const got = (await api(`/api/nodes/${encodeURIComponent(targetId)}/events?limit=100`, { signal })).events;
+    if (reqEpoch !== epoch || props.id !== targetId) return;
     const ids = new Set(events.value.map((e) => e.id));
     events.value = [...events.value, ...got.filter((e) => !ids.has(e.id))].sort((a, b) => (idLess(a.id, b.id) ? 1 : -1));
   } catch {}
@@ -34,40 +48,64 @@ const diags = ref([]);
 const diagErr = ref("");
 const openDiag = ref(null);
 async function loadDiags() {
+  const targetId = props.id;
+  const reqEpoch = epoch;
+  const signal = controller?.signal;
   try {
-    diags.value = (await api(`/api/ai/diagnoses?node=${encodeURIComponent(props.id)}&hours=24&limit=50`)).diagnoses;
+    const res = await api(`/api/ai/diagnoses?node=${encodeURIComponent(targetId)}&hours=24&limit=50`, { signal });
+    if (reqEpoch !== epoch || props.id !== targetId) return;
+    diags.value = res.diagnoses;
     diagErr.value = "";
   } catch (e) {
+    if (e?.aborted || reqEpoch !== epoch || props.id !== targetId) return;
     diagErr.value = aiDown(e) ? "AI 服务不可用" : `加载失败：${e.message}`;
   }
+}
+
+function resetAndLoad() {
+  epoch += 1;
+  controller?.abort();
+  controller = new AbortController();
+  clearTimeout(diagTimer);
+  points.value = [];
+  events.value = [];
+  diags.value = [];
+  err.value = "";
+  diagErr.value = "";
+  openDiag.value = null;
+  loadSeries();
+  loadEvents();
+  loadDiags();
 }
 
 let timer = null;
 let off = null;
 onMounted(() => {
-  loadSeries();
-  loadEvents();
-  loadDiags();
+  resetAndLoad();
   timer = setInterval(loadSeries, 10000);
   off = onEvent((e) => {
     if (e.node === props.id && !events.value.some((x) => x.id === e.id)) events.value.unshift(e);
-    if (e.node === props.id && e.kind === "diagnosis") setTimeout(loadDiags, 300);
+    if (e.node === props.id && e.kind === "diagnosis") {
+      const targetId = props.id;
+      const reqEpoch = epoch;
+      clearTimeout(diagTimer);
+      diagTimer = setTimeout(() => {
+        if (reqEpoch === epoch && props.id === targetId) loadDiags();
+      }, 300);
+    }
   });
 });
 onBeforeUnmount(() => {
+  epoch += 1;
+  controller?.abort();
+  clearTimeout(diagTimer);
   clearInterval(timer);
   off?.();
 });
 watch(
   () => props.id,
   () => {
-    points.value = [];
-    events.value = [];
-    diags.value = [];
-    openDiag.value = null;
-    loadSeries();
-    loadEvents();
-    loadDiags();
+    resetAndLoad();
   },
 );
 

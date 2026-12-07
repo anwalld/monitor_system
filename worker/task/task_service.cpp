@@ -41,10 +41,19 @@ TaskConfig TaskConfig::parse(const lm::Config& cfg, unsigned ncpu, const char* e
   c.require_ticket = cfg.get<bool>("task.require_ticket", false);
   c.ledger_path = cfg.get<std::string>("task.ledger_path", "");
   c.manager_identity = cfg.get<std::string>("admission_tls.manager_identity", "");
-  if (c.require_ticket && (c.ledger_path.empty() || c.manager_identity.empty() || !c.token.empty())) {
-    throw lm::ConfigError("ticket mode needs ledger_path and manager_identity, without a legacy token");
+  const bool env_has_token = env_token != nullptr && env_token[0] != '\0';
+  if (env_has_token) c.token = env_token;
+  if (c.require_ticket) {
+    if (!c.token.empty()) {
+      throw lm::ConfigError(env_has_token
+                                ? "ticket mode conflicts with legacy token in LM_TASK_TOKEN"
+                                : "ticket mode conflicts with legacy token in task.token");
+    }
+    if (c.ledger_path.empty() || c.manager_identity.empty()) {
+      throw lm::ConfigError(
+          "ticket mode requires task.ledger_path and admission_tls.manager_identity");
+    }
   }
-  if (env_token != nullptr && env_token[0] != '\0') c.token = env_token;
   c.max_concurrent = cfg.get<int>("task.max_concurrent", 0);
   c.default_timeout_s = cfg.get<uint32_t>("task.default_timeout_s", c.default_timeout_s);
   c.max_timeout_s = cfg.get<uint32_t>("task.max_timeout_s", c.max_timeout_s);

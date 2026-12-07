@@ -36,12 +36,13 @@ struct MetricsRow {
   std::optional<double> net_retrans_rate;
   double score_avg = 0;
   int samples = 0;
+  int net_samples = 0;
+  std::string batch_id;
 };
 
 class MetricsAggregator {
  public:
-  explicit MetricsAggregator(int64_t bucket_ms = 300 * 1000, int64_t grace_ms = 5000)
-      : bucket_ms_(bucket_ms), grace_ms_(grace_ms) {}
+  explicit MetricsAggregator(int64_t bucket_ms = 300 * 1000, int64_t grace_ms = 5000);
 
   void add(const MetricPoint& p);
   // 取出所有“结束时刻 + 宽限 ≤ now”的桶。
@@ -61,10 +62,12 @@ class MetricsAggregator {
     double score_sum = 0;
     int n = 0;
   };
-  static MetricsRow finish(const std::pair<std::string, int64_t>& key, const Acc& a);
+  MetricsRow finish(const std::pair<std::string, int64_t>& key, const Acc& a);
 
   const int64_t bucket_ms_;
   const int64_t grace_ms_;
+  std::string batch_prefix_;
+  uint64_t batch_seq_ = 0;
   std::map<std::pair<std::string, int64_t>, Acc> acc_;  // (node, bucket_start) → 累计
 };
 
