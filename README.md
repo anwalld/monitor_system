@@ -1,61 +1,95 @@
-<div align="center">
+# linux-monitor · Linux 集群监控与任务调度
 
-# linux-monitor
+[![CI](https://github.com/anwalld/monitor_system/actions/workflows/ci.yml/badge.svg)](https://github.com/anwalld/monitor_system/actions/workflows/ci.yml) · [MIT](LICENSE) · C++17 · gRPC · eBPF · Python 3.11 · Vue 3
 
-**感知真实负载的 Linux 集群监控与任务调度系统**
+Worker 每秒采集 CPU、调度延迟、可用内存和网卡质量。Manager 结合节点负载、在途任务和剩余并发容量，按权重抽样选择 Worker。客户端拿到地址后直连 Worker 提交任务，因此大块输入和执行结果无需经过 Manager。
 
-内核模块读 CPU · eBPF 测调度延迟 · 多网卡链路质量 · 熔断式节点状态机 · AI 诊断与运维问答
+[快速开始](#快速开始) · [架构](#架构) · [票据与机器人联动](#票据与机器人联动) · [实测结果](#实测结果) · [构建](#构建) · [测试](#测试) · [参考](#参考) · [目录](#目录)
 
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?logo=cplusplus)](https://isocpp.org/)
-[![Linux 6.8](https://img.shields.io/badge/Linux-6.8%20%7C%20eBPF-FCC624.svg?logo=linux&logoColor=black)](https://ebpf.io/)
-[![gRPC](https://img.shields.io/badge/gRPC-Protobuf-244c5a.svg)](https://grpc.io/)
-[![Python](https://img.shields.io/badge/Python-3.11%20%7C%20FastAPI-3776AB.svg?logo=python&logoColor=white)](ai/)
-[![Vue 3](https://img.shields.io/badge/Vue-3%20%7C%20ECharts-4FC08D.svg?logo=vuedotjs&logoColor=white)](web/)
+## 快速开始
 
-[特性](#特性) · [架构](#架构) · [实测结果](#实测结果) · [快速开始](#快速开始) · [构建](#构建) · [使用](#使用) · [参考](#参考) · [里程碑](#里程碑)
+### 在一台机器上看采样
 
-</div>
+从仓库根目录使用 Docker 构建 Linux 版本。首次构建需要下载依赖。默认配置支持从 `/proc/stat` 读取 CPU 数据，无需先加载内核模块或启动数据库。
 
----
+```bash
+git clone https://github.com/anwalld/monitor_system.git
+cd monitor_system
+docker build -f deploy/docker/builder.Dockerfile -t lm-builder .
+docker run --rm --init -v "$PWD":/src -w /src lm-builder bash -ec '
+  cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build-linux -j 4
+  ctest --test-dir build-linux --output-on-failure
+'
+docker run --rm -it -v "$PWD":/src:ro -w /src lm-builder \
+  ./build-linux/worker/worker -c config/worker.yaml --dry-run
+```
 
-Worker 每秒采集节点指标，Manager 给每台节点打分，把每个任务派给**此刻真正最闲**的节点。有人直接登录节点跑负载，Manager 也看得到。故障节点 3 秒内隔离，恢复后慢启动。AI 服务做异常诊断、运维问答、负载预测和日报，只给建议；AI 整个挂掉，调度照常运行。
+看到持续输出的 JSON 样本后，检查 `node_id`、递增的 `seq`、`cpu_busy` 和 `mem_avail_ratio`。按 Ctrl+C 退出。普通容器缺少内核探针或原始套接字权限时，部分指标可能缺失。`--dry-run` 只打印采样，不向 Manager 注册。
 
-## 特性
+### 启动 Manager 和看板
 
-| | |
-|---|---|
-| ⚡ **低开销 CPU 采集** | 自写内核模块 `cpustat` 把每核空闲时间写进只读共享页，用户态按 seqlock 协议无锁读取。读取耗时比 `/proc/stat` **降低 99.8%**，加载卸载 1000 次无泄漏 |
-| 🔬 **eBPF 调度延迟** | CO-RE 程序统计 run queue 排队延迟直方图，与 bcc `runqlat` 的分布距离 0.04；单核拥挤时 P99 升高约 258 倍，比 CPU 使用率更早反映“排不上队” |
-| 🌐 **多网卡链路质量** | 每块网卡用绑定该网卡的原始 ICMP socket 每 200 ms 探测，加上按网卡归类的 TCP 重传率和流量；netem 弱网只让对应网卡变差 |
-| 🎯 **概率调度** | 分数 × 在途降权 × 超时衰减 × 慢启动，按权重加权抽样，避免羊群效应；客户端 `Allocate` 拿到地址后直连 Worker，任务数据不经过 Manager |
-| 🛡️ **熔断式状态机** | 慢启动 → 正常 → 剔除 / 急救。急救每 1 ms 一条探测，最长 10 秒，反复急救指数退避；进程停止 2.7 秒剔除 |
-| 📊 **实时看板** | Vue 3 + ECharts，WebSocket 推送，遵循 Apple HIG 规范（自适应系统明暗模式、可折叠侧边栏与调度权重分布带、全量无障碍支持）；断线退避重连，按事件 id 补发、去重，Manager 重启后事件不丢不重 |
-| 🤖 **AI 旁路** | 稳健 z 分数检测 + LLM 结构化诊断（JSON schema 校验）；六个只读工具的运维问答，同时是 MCP server；日报数字由代码计算，LLM 只写正文并逐个核对 |
-| 🧪 **可验证** | GoogleTest 单元测试与 Redis/MySQL 集成测试、ThreadSanitizer 构建、pytest、GitHub Actions CI、故障注入评估脚本、四组对照实验 |
+在 Linux 主机上安装 Docker Compose v2。按[部署说明](deploy/README.md)复制环境文件并填写 `REDIS_PASSWORD`、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`，按需设置 `API_TOKEN`。部署用的 Redis 和 MySQL 会发布端口，请在受控网络中运行并限制外部访问。
+
+```bash
+cd deploy
+cp -n .env.example .env
+# 编辑 .env 后启动服务
+docker compose up -d --build --wait
+docker compose ps
+curl -fsS http://127.0.0.1/api/health
+cd ..
+```
+
+默认在浏览器打开 Manager 主机的 80 端口。自定义 `HTTP_PORT` 后，健康检查和浏览器地址都要换端口。检查响应中的 `redis` 字段确认热存储是否可用。Worker 尚未接入时，看板的节点列表为空。
+
+### 接入 Worker
+
+在目标机上执行 [check-worker-host.sh](deploy/check-worker-host.sh) 检查内核、BTF 和网卡。在构建机上准备与目标机架构一致的 `build-linux/worker/worker`，配置好 SSH 和免密 sudo 后执行以下命令。将示例地址和主机名替换为实际值。
+
+```bash
+deploy/install-worker.sh -m 192.0.2.10:50051 -u ubuntu worker1 worker2
+```
+
+安装脚本会在目标机编译并加载 cpustat，安装 systemd 服务并保留已有配置。用 `systemctl status lm-worker` 和 `journalctl -u lm-worker -n 50` 检查上报。需要执行任务时，再在 [worker.yaml](config/worker.yaml) 开启任务服务并设置允许执行的命令和认证方式。
 
 ## 架构
 
-```
-            gRPC Report（每秒）              旁路（挂掉不影响调度）
- ┌────────┐ ───────────────────► ┌─────────┐ ──► Redis（热数据） ──► AI 服务
- │ Worker │                      │ Manager │ ──► MySQL（5 分钟聚合）
- │  ×N    │ ◄─── Probe/Rescue ── │         │ ──► WebSocket ──► 看板
- └────────┘                      └─────────┘
-     ▲  任务直连 Submit                ▲ Allocate
-     └──────────── 客户端 ─────────────┘
+```mermaid
+flowchart LR
+  client[客户端] -->|Allocate| manager[Manager]
+  client -->|Submit| worker[Worker]
+  worker -->|Report / OnTaskEvent| manager
+  manager -->|Probe / Rescue| worker
+  manager --> redis[(Redis 热数据)]
+  manager --> mysql[(MySQL 聚合与任务记录)]
+  manager -->|REST / WebSocket| web[Vue 看板]
+  redis --> ai[AI 服务]
+  mysql --> ai
+  ai -->|诊断与日报| mysql
+  ai -->|可选预测因子| manager
+  ai -->|问答与诊断| web
 ```
 
-- **Worker**（C++）：采集线程每秒出一条样本（CPU 来自 `/dev/cpustat`，调度延迟来自 eBPF，内存、磁盘来自 `/proc`，网卡来自原始 socket 与 Netlink），经环形缓冲交给上报线程；可选的任务服务用 `posix_spawn` 执行白名单命令，子进程不继承 Worker 的能力。
-- **Manager**（C++）：接收上报、维护节点表，100 ms 主循环打分、剔除、推进状态机；`Scheduler` 服务负责分配和在途任务账；热数据写 Redis，冷数据由独立线程写 MySQL，看板接口基于 Drogon。
-- **AI 服务**（Python）：只读 Redis 和 MySQL，写诊断和日报；负载预测经 `Advisor` 接口推给 Manager（默认关闭）。
-- **看板**（Vue 3）：总览、节点详情、事件、诊断、运维问答、运行日报、设置，按 Apple HIG 规范设计（可折叠侧边栏 `⌘\` / `Ctrl+\`、窄屏抽屉、自适应系统明暗主题与无障碍对比度），由 Nginx 统一入口。
+| 模块 | 关键实现 |
+| --- | --- |
+| 采集 | [cpustat](kmod/cpustat/) 共享页、[eBPF](bpf/) 调度延迟、[多网卡探测](worker/netprobe/) |
+| 调度 | [节点表](manager/ingest/node_table.cpp) 维护状态和容量，[分配服务](manager/api/scheduler_service.cpp) 选择节点并记录在途任务 |
+| 存储 | [独立写线程](manager/storage/) 处理热数据和冷数据。数据库短暂断开时，分配仍可继续，缓冲容量有限 |
+| 运维 | [看板](web/) 展示节点、事件和诊断，[AI 服务](ai/) 提供问答、日报和可选负载预测，预测推送默认关闭 |
 
-调度链路上只有 Worker 和 Manager 两方，Redis、MySQL、AI 任何一个挂掉都不影响分配。
+## 票据与机器人联动
+
+**任务准入**与**同机遥测**可分别启用，样例配置默认关闭两者。配置约束和验证范围见[边缘遥测与票据验收记录](docs/edge-telemetry-validation.md)。
+
+1. 启用票据时，在 [Manager](config/manager.yaml) 设置 `allocation.require_ticket`，在 Worker 启用 `task.enabled` 和 `task.require_ticket`，配置双向 TLS 并预建私有账本。票据模式与旧 token 互斥。
+2. 客户端在 Allocate 前按[指纹规则](common/include/lm/task_fingerprint.h)绑定命令、参数、超时、ROS 域和工作目录。Submit 使用同一组字段和签发的票据。指定的绝对目录须位于 Worker 配置的 `task.work_root_dir` 下。
+3. Manager 对账时，若任务从快照消失，会向 Worker 查询最终结果。等待确认期间，同一个作业和尝试编号不能再次分配，其它尝试可使用已释放的容量。
+4. 如需接入 [AMR Fleet](https://github.com/anwalld/amr-fleet-ros2)，让 Worker 的 `edge_telemetry_path` 和 ROS 监控节点的 `edge_telemetry_shm_path` 指向同机同一份 [320 字节共享页](common/include/lm/lm_edge_telemetry_abi.h)。配置实际网卡名并检查调度延迟和网络样本是否有效。纯遥测不要求开启任务服务。
 
 ## 实测结果
 
-三节点对照实验：虚拟机 lm-worker-1（被另一个项目长期占用）加 Mac 上两个限 2 核的容器，速率 8 个任务/秒，每组 10 轮，每轮随机挑一台节点 `stress` 打满 60 秒。
+以下为仓库中保存的历史实验。一台虚拟机和两个限 2 核的容器共同执行任务，速率为每秒 8 个任务。每组 10 轮，每轮随机选择一个节点，用 `stress` 持续施压 60 秒。
 
 | 组 | P50 ms | P99 ms | 干扰期 P99 ms | 干扰节点占比降到一半 |
 |---|---|---|---|---|
@@ -64,7 +98,7 @@ Worker 每秒采集节点指标，Manager 给每台节点打分，把每个任�
 | **本系统（不带预测）** | 434 | **1427** | **1773** | **10/10 次，中位 5.8 秒** |
 | 本系统（带预测） | 427 | 1706 | 1768 | 10/10 次，中位 6.0 秒 |
 
-本系统每次都在约 6 秒内避开被干扰的节点，P99 低 8%–23%，干扰期 P99 低约 24%。三节点下轮间波动大，统计上还不显著（p 0.15–0.64），负载预测没有带来提升，所以默认不推送。明细见 [`experiments/results/m10-3node/summary.md`](experiments/results/m10-3node/summary.md)。
+与轮询相比，未开启预测的调度策略在干扰期将 P99 从 2336 ms 降至 1773 ms。三节点下轮间波动大，统计上还不显著（p 0.15–0.64），负载预测没有带来提升，所以默认不推送。明细见 [`experiments/results/m10-3node/summary.md`](experiments/results/m10-3node/summary.md)。
 
 这轮实验里本系统的失败数反而是轮询的约 3 倍：任务集中到少数节点时撞上了 Worker 的并发上限。之后加上**并发上限感知**（Worker 上报上限，Manager 跳过在途已满的节点），用同样的种子复跑：
 
@@ -76,38 +110,9 @@ Worker 每秒采集节点指标，Manager 给每台节点打分，把每个任�
 
 本系统失败数降到三组最少，P99 比轮询低 33%，轮间标准差从 602 ms 降到 124 ms；逐轮配对 8–9/10 轮优于轮询，p 0.12–0.20，仍不算显著。明细见 [`experiments/results/cap-3node/summary.md`](experiments/results/cap-3node/summary.md)。
 
-其他单项验收：
-
-- **故障隔离**：进程停止 2.7 秒剔除；丢弃探测端口的包 2.9 秒剔除；执行超时触发急救，2.2 秒恢复。
-- **负载感知**：本地 `stress` 打满时，该节点任务占比从约 60% 降到 0，结束后 10 秒内回升，2464 个任务无失败。
-- **存储容错**：MySQL 断开 70 秒，调度不受影响，恢复后一行不少。
-- **AI**：16 次故障注入全部检出，延迟 2.5–5 秒；运维问答 20 题全对，平均 1 次工具调用、2.3 秒；停掉 AI 时调度 0 失败。
-
-## 快速开始
-
-**Manager 机**（Docker Compose：Redis、MySQL、Manager、AI 服务、Nginx）：
-
-```bash
-git clone https://github.com/anwalld/monitor_system.git && cd monitor_system/deploy
-cp .env.example .env      # 填写三个密码
-docker compose up -d --build --wait
-```
-
-浏览器打开 `http://<manager_ip>/` 就是看板。`.env` 里设了 `API_TOKEN` 时，第一次打开 `http://<manager_ip>/#/?token=<API_TOKEN>`。
-
-**Worker 机**（Ubuntu 24.04，内核 6.8）：
-
-```bash
-deploy/check-worker-host.sh                          # 自检：内核、BTF、NO_HZ、网卡
-deploy/policy-route.sh                               # 多网卡策略路由
-deploy/install-worker.sh -m <manager_ip>:50051 -u ubuntu worker1 worker2 worker3
-```
-
-安装脚本会装运行时库，在目标机上编译并加载 `cpustat` 模块，创建 `lm` 用户，写 `/etc/lm/worker.yaml`，用 systemd 启动 `lm-worker`。详细步骤见 [deploy/README.md](deploy/README.md)。
-
 ## 构建
 
-依赖：CMake ≥ 3.20、C++17 编译器、gRPC、Protobuf、OpenSSL、spdlog、yaml-cpp、hiredis；Manager 另需 mariadb-connector-c 和 Drogon（缺少时 MySQL 写入、看板接口编为桩）；eBPF 需 clang、libbpf、libelf、bpftool（仅 Linux）；看板需 Node.js 22+。redis-plus-plus 和 GoogleTest 找不到时自动下载构建。
+依赖：CMake ≥ 3.20、C++17 编译器、gRPC、Protobuf、OpenSSL、spdlog、yaml-cpp、hiredis；Manager 另需 mariadb-connector-c 和 Drogon（缺少时 MySQL 写入、看板接口编为桩）；eBPF 需 clang、libbpf、libelf、bpftool（仅 Linux）；看板需 Node.js 20 或更新版本。redis-plus-plus 和 GoogleTest 找不到时自动下载构建。
 
 <details open>
 <summary><b>Ubuntu 24.04</b>（Worker 与 Manager 的目标环境）</summary>
@@ -115,9 +120,10 @@ deploy/install-worker.sh -m <manager_ip>:50051 -u ubuntu worker1 worker2 worker3
 ```bash
 sudo apt install -y build-essential cmake ninja-build pkg-config \
     libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler \
-    libssl-dev libspdlog-dev libyaml-cpp-dev libhiredis-dev \
+    libssl-dev libspdlog-dev libyaml-cpp-dev libhiredis-dev libmariadb-dev \
+    libdrogon-dev libjsoncpp-dev uuid-dev zlib1g-dev libpq-dev libsqlite3-dev libbrotli-dev \
     clang llvm libbpf-dev libelf-dev linux-tools-generic
-cmake -S . -B build -G Ninja      # 输出中应有“eBPF：已启用”
+cmake -S . -B build -G Ninja      # 检查输出中的 eBPF 和数据库支持状态
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
@@ -154,24 +160,22 @@ docker run --rm -v "$PWD":/src -w /src lm-builder bash -c \
 | `LM_ENABLE_BPF` | AUTO | AUTO：Linux 上找到 clang、bpftool、libbpf 和 BTF 时启用；ON：缺少时报错；OFF：不编译 |
 | `LM_VMLINUX_BTF` | `/sys/kernel/btf/vmlinux` | 生成 `vmlinux.h` 用的 BTF 文件 |
 
-Redis 集成测试需设置 `LM_TEST_REDIS_URI=tcp://host:6379`（有密码再设 `LM_TEST_REDIS_PASSWORD`），否则跳过。
-
-CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在每个 PR 和 main 的推送上跑：lm-builder 镜像里构建并跑全部单元测试（起 Redis、MySQL 容器，集成测试不跳过；在 runner 内核上编译并加载 cpustat 模块，先跑 200 次加载卸载与泄漏检查和模块自带测试，再把 `/dev/cpustat` 传进测试容器）、ThreadSanitizer 构建与测试、Manager 与看板镜像构建和启动检查、AI 服务 pytest、看板构建。
-
-## 使用
-
-### 单机调试
+## 测试
 
 ```bash
-make -C kmod/cpustat && sudo insmod kmod/cpustat/cpustat.ko   # 仅 Linux，可选
-./build/worker/worker -c config/worker.yaml --dry-run          # 不上报，每秒打印一条 JSON 样本
-./build/worker/cpu_read_bench                                  # 共享页 vs /proc/stat 读取耗时
-LM_REDIS_PASSWORD=... ./build/manager/manager -c config/manager.yaml
-./build/experiments/lm-bench allocate -m 127.0.0.1:50051 -n 1000   # 申请 1000 次，打印各 Worker 被选中比例
-./build/experiments/lm-bench submit -m 127.0.0.1:50051 -r 10 -d 60 --token <token>  # 每秒 10 个任务压测
+# AI 镜像构建期间生成 Advisor 客户端
+docker build -f deploy/docker/ai.Dockerfile -t lm-ai .
+docker run --rm lm-ai python -m pytest -q
+
+# 看板连接回归和生产构建
+(cd web && npm ci && node --test tests/*.test.js && npm run build)
 ```
 
-共享遥测页和票据模式默认关闭。共享页可在 [`config/worker.yaml`](config/worker.yaml) 设置 `edge_telemetry_path`；票据模式需同时启用 Worker 的 `task.require_ticket` 和 Manager 的 `allocation.require_ticket`、配置双向 TLS 并预创建私有账本。部署约束和测试边界见[验收记录](docs/edge-telemetry-validation.md)。
+C++ 的 CTest 命令见[快速开始](#快速开始)。要运行存储集成测试，使用隔离的 Redis 和 MySQL 8 测试库，按 [init.sql](deploy/mysql/init.sql) 初始化表，并把 `LM_TEST_REDIS_URI`、`LM_TEST_MYSQL_HOST`、`LM_TEST_MYSQL_USER`、`LM_TEST_MYSQL_PASSWORD` 传给测试进程。未配置服务时对应测试会跳过。内核模块测试需要 Linux 主机提供 `/dev/cpustat`。完整构建矩阵见 [CI](.github/workflows/ci.yml)。
+
+**升级旧库**时，Manager 首次写指标前检查 `net_samples` 和 `last_batch_id`。缺列时需有 ALTER 权限，也可由管理员预先按表定义补齐。网络均值按有效网络样本数合并。单写线程会先确认上次断线的批次，再写入同桶迟到样本。内存缓冲无法在进程退出后恢复。
+
+## 使用
 
 ### Worker 的自动降级
 
@@ -183,16 +187,18 @@ LM_REDIS_PASSWORD=... ./build/manager/manager -c config/manager.yaml
 
 ### 查看数据
 
+在能访问测试 Redis 的终端中设置实际的 `NODE_ID` 和连接参数。
+
 ```bash
-redis-cli HGETALL node:<node_id>                # 最新指标、分数明细与剔除状态
-redis-cli ZRANGE node:<node_id>:ts -5 -1        # 最近 5 秒样本
+redis-cli HGETALL "node:${NODE_ID}"                # 最新指标、分数明细与剔除状态
+redis-cli ZRANGE "node:${NODE_ID}:ts" -5 -1        # 最近 5 秒样本
 redis-cli XREVRANGE stream:events + - COUNT 10  # 最近 10 条事件
 ```
 
 ## 参考
 
 <details>
-<summary><b>任务流程与选择权重</b></summary>
+<summary><b>普通模式的任务流程与选择权重</b></summary>
 
 ```
 客户端 ──Allocate──► Manager（选节点，记账 ALLOCATED）
@@ -249,7 +255,7 @@ token 放在 `Authorization: Bearer <token>` 或（WebSocket）`?token=`。开�
 <details>
 <summary><b>AI 服务</b></summary>
 
-AI 服务是独立进程，只读 Redis 和 MySQL，停掉它不影响调度。
+AI 服务独立运行，从 Redis 和 MySQL 读取监控数据，将诊断和日报写入 MySQL。关闭 AI 后，Manager 仍可分配任务。
 
 - **异常检测**（每秒，纯统计）：每节点每指标 10 分钟窗口，稳健 z 分数 |z| > 4 连续 3 个点算异常，只看变坏方向；`evict`、`rescue_start` 等直接算异常。同一节点 10 分钟只诊断一次，严重度升级除外。
 - **LLM 诊断**：把异常、最近 10 分钟指标、状态转移、任务超时、其他节点中位数交给 LLM，按 JSON schema 输出（severity、summary、causes、actions），pydantic 校验，不合格重试一次。只给建议，不执行操作。
@@ -270,7 +276,7 @@ AI 服务是独立进程，只读 Redis 和 MySQL，停掉它不影响调度。
 MCP server（stdio）接入 Claude Code 等客户端：
 
 ```bash
-claude mcp add lm-ops -- ssh <manager机> \
+claude mcp add lm-ops -- ssh "$MANAGER_HOST" \
   'sudo docker run --rm -i --network host --env-file ~/lm/deploy/.env.mcp lm-ai python -m chat.mcp_server'
 ```
 
@@ -282,9 +288,9 @@ claude mcp add lm-ops -- ssh <manager机> \
 `Scheduler.Allocate` 的 `policy` 字段可选 `score`（默认）、`score_nopred`、`rr`（轮询）、`wrr`（按核数的平滑加权轮询）。对照策略只排除失联和探测失败的节点，其余流程相同，四组可以在同一台 Manager 上交替跑。
 
 ```bash
-python3 experiments/compare_data_server.py --listen 127.0.0.1:18200          # 网络型任务的下载源
-python3 experiments/compare.py --out experiments/results/<name> --token "$TOKEN" --node …
-python3 experiments/compare_stats.py experiments/results/<name> --md summary.md --json summary.json
+python3 experiments/compare_data_server.py --help
+python3 experiments/compare.py --help
+python3 experiments/compare_stats.py --help
 ```
 
 工作负载为 CPU 密集、IO 密集、网络密集按 2:1:1 混合，同一轮四组用同一种子；指标包括 P50、P99、干扰期 P99、吞吐、失败，以及干扰节点占比降到一半的时间。

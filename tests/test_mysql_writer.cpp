@@ -9,6 +9,17 @@
 
 #include "storage/mysql_writer.h"
 
+namespace lm::manager {
+
+// Simulate a lost acknowledgement without interrupting unrelated DB sessions.
+struct MysqlWriterTestPeer {
+  static MysqlClient& db(MysqlWriter& writer) { return writer.db_; }
+  static bool schema_checked(const MysqlWriter& writer) { return writer.schema_checked_; }
+  static const auto& retry(const MysqlWriter& writer) { return writer.retry_buckets_; }
+};
+
+}  // namespace lm::manager
+
 using namespace lm::manager;
 
 namespace {
@@ -165,9 +176,9 @@ TEST_F(MysqlWriterTest, LostConnectionKeepsBatchForRetry) {
   w.flush(kBase, 0, false);  // 建立连接
   ASSERT_EQ(w.errors(), 0U);
   // 掐掉写线程的连接（模拟 MySQL 重启 / 网络中断）
-  auto ids = q("SELECT id FROM information_schema.processlist WHERE user='" + opt_.db.user +
-               "' AND id <> CONNECTION_ID()");
-  for (const auto& r : ids) db_->exec("KILL " + r[0]);
+  auto id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
   w.consume({tc("k", TaskKind::kAllocated, kBase, true), tc("k", TaskKind::kSent, kBase + 1),
              pt(kBase + 1000, 0.5)});
   w.flush(kBase + 306 * S, 1, false);  // 连接已断：失败，这一批留在缓冲
@@ -180,6 +191,57 @@ TEST_F(MysqlWriterTest, LostConnectionKeepsBatchForRetry) {
   EXPECT_EQ(r[0][0], "received");
   EXPECT_EQ(r[0][1], "0");
   EXPECT_EQ(q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1'").size(), 1U);
+}
+
+TEST_F(MysqlWriterTest, LostSchemaQueryDoesNotMarkColumnsReady) {
+  MysqlQueue mq(64);
+  MysqlWriter w(mq, opt_);
+  ASSERT_TRUE(MysqlWriterTestPeer::db(w).ensure(0));
+  auto id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
+  w.consume({pt(kBase + S, 0.2)});
+  w.flush(kBase + 306 * S, 1, false);
+  EXPECT_FALSE(MysqlWriterTestPeer::schema_checked(w));
+  EXPECT_GT(w.errors(), 0U);
+  w.flush(kBase + 307 * S, 10000, false);
+  EXPECT_TRUE(MysqlWriterTestPeer::schema_checked(w));
+  const auto rows = q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1'");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], "1");
+}
+
+TEST_F(MysqlWriterTest, RetryDoesNotMixLateSamplesForSameBucket) {
+  MysqlQueue mq(64);
+  MysqlWriter w(mq, opt_);
+  w.consume({pt(kBase + S, 0.2)});
+  w.flush(kBase + S, 0, false);
+  auto id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
+  w.flush(kBase + 306 * S, 1, false);
+  const auto& retry = MysqlWriterTestPeer::retry(w);
+  ASSERT_EQ(retry.size(), 1U);
+  // 模拟写入成功但响应丢失。此时同桶又到达一个迟到样本。
+  ASSERT_TRUE(db_->exec(w.sql_metrics(retry))) << db_->error();
+  w.consume({pt(kBase + 2 * S, 0.8)});
+  // 第二次重试前连接又断开。尚未确认的批次必须原样保留。
+  ASSERT_TRUE(MysqlWriterTestPeer::db(w).ensure(10000));
+  id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
+  w.flush(kBase + 307 * S, 10001, false);
+  ASSERT_FALSE(retry.empty());
+  const auto pending = retry.size();
+  // 再次模拟已提交但未收到确认，然后正常重放。
+  ASSERT_TRUE(db_->exec(w.sql_metrics(retry))) << db_->error();
+  w.flush(kBase + 308 * S, 20000, false);
+  EXPECT_EQ(pending, 1U);
+  EXPECT_TRUE(retry.empty());
+  const auto rows = q("SELECT samples, cpu_avg FROM node_metrics_5m WHERE node_id='" + p_ + "w1'");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], "2");
+  EXPECT_NEAR(std::stod(rows[0][1]), 0.5, 1e-5);
 }
 
 TEST_F(MysqlWriterTest, ThreadWritesAndUnreachableDoesNotBlock) {
@@ -218,8 +280,8 @@ TEST_F(MysqlWriterTest, ThreadWritesAndUnreachableDoesNotBlock) {
 TEST_F(MysqlWriterTest, MetricsBatchIdempotentAndNetWeightedMerge) {
   MysqlQueue mq(64);
   MysqlWriter w(mq, opt_);
-  // 触发列检查，确保旧表也能自动补齐 net_samples / last_batch_id
-  w.consume({NodeRow{p_ + "wm", "10.0.0.2:50052", 4, kBase}});
+  // 保留一个未结束的桶，触发旧表的列检查。
+  w.consume({pt(kBase, 0.2)});
   w.flush(kBase, 0, false);
 
   // 批 1：100 样本，1 有效网络样本（RTT 10ms）

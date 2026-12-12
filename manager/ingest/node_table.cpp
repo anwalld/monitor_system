@@ -179,10 +179,10 @@ bool NodeTable::reconcile_ticket(const AdmissionSnapshot& s,
   return tickets_[s.node_id()].reconcile(s, vanished_tasks);
 }
 
-void NodeTable::settle_ticket_task(const std::string& node_id, const TicketOccupancy::Key& key) {
+void NodeTable::settle_ticket_task(const std::string& node_id, const TicketOccupancy::TrackedTask& task) {
   std::lock_guard<std::mutex> lk(mu_);
   auto it = tickets_.find(node_id);
-  if (it != tickets_.end()) it->second.settle_task(key);
+  if (it != tickets_.end()) it->second.settle_task(task);
 }
 
 void NodeTable::settle_ticket_task_id(const std::string& node_id, const std::string& task_id) {

@@ -89,7 +89,7 @@ grpc::Status CollectorService::Report(grpc::ServerContext* ctx, const lm::Sample
             c.ts_ms = lm::wall_ms();
             task_sink_(std::move(c));
           }
-          table_.settle_ticket_task(req->node_id(), t.key);
+          table_.settle_ticket_task(req->node_id(), t);
         }
       }
     }

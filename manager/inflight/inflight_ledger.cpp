@@ -70,7 +70,7 @@ size_t TicketOccupancy::used() const {
 }
 
 bool TicketOccupancy::reserve(const Key& key, std::string task_id) {
-  return !full() && !members_.count(key) &&
+  return !full() && !contains(key) &&
          reservations_.emplace(key, Pending{Reservation::InFlight, fence_, std::move(task_id)}).second;
 }
 

@@ -189,7 +189,7 @@ class NodeTable {
                         uint64_t input_bytes, Policy policy = Policy::kScore);
   bool reconcile_ticket(const AdmissionSnapshot&,
                         std::vector<TicketOccupancy::TrackedTask>* vanished_tasks = nullptr);
-  void settle_ticket_task(const std::string& node_id, const TicketOccupancy::Key& key);
+  void settle_ticket_task(const std::string& node_id, const TicketOccupancy::TrackedTask& task);
   void settle_ticket_task_id(const std::string& node_id, const std::string& task_id);
   bool ticket_event(const std::string&, uint64_t incarnation, uint64_t sequence);
   SelectResult reserve_ticket(int64_t now, double u, const TicketOccupancy::Key&,

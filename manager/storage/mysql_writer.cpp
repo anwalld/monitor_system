@@ -201,21 +201,29 @@ bool MysqlWriter::exec(const char* what, const std::string& sql, std::size_t row
   return false;
 }
 
-void MysqlWriter::ensure_metrics_columns() {
-  if (schema_checked_) return;
-  auto has_col = [&](const char* col) {
-    auto r = db_.query(
-        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
-        "AND TABLE_NAME='node_metrics_5m' AND COLUMN_NAME='" + std::string(col) + "'");
-    return r && !r->empty() && !(*r)[0].empty() && (*r)[0][0] != "0";
-  };
-  if (!has_col("net_samples")) {
-    db_.exec("ALTER TABLE node_metrics_5m ADD COLUMN net_samples INT NOT NULL DEFAULT 0");
+bool MysqlWriter::ensure_metrics_columns() {
+  if (schema_checked_) return true;
+  const auto columns = db_.query(
+      "SELECT LOWER(COLUMN_NAME) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+      "AND TABLE_NAME='node_metrics_5m' AND COLUMN_NAME IN ('net_samples','last_batch_id')");
+  if (!columns) return false;
+  bool have_samples = false;
+  bool have_batch = false;
+  for (const auto& row : *columns) {
+    if (row.empty()) continue;
+    if (row[0] == "net_samples") have_samples = true;
+    if (row[0] == "last_batch_id") have_batch = true;
   }
-  if (!has_col("last_batch_id")) {
-    db_.exec("ALTER TABLE node_metrics_5m ADD COLUMN last_batch_id VARCHAR(64) NOT NULL DEFAULT ''");
+  if (!have_samples &&
+      !db_.exec("ALTER TABLE node_metrics_5m ADD COLUMN net_samples INT NOT NULL DEFAULT 0")) {
+    return false;
+  }
+  if (!have_batch && !db_.exec(
+          "ALTER TABLE node_metrics_5m ADD COLUMN last_batch_id VARCHAR(64) NOT NULL DEFAULT ''")) {
+    return false;
   }
   schema_checked_ = true;
+  return true;
 }
 
 void MysqlWriter::flush(int64_t now_wall_ms, int64_t now_mono_ms, bool all) {
@@ -239,7 +247,6 @@ void MysqlWriter::flush(int64_t now_wall_ms, int64_t now_mono_ms, bool all) {
     // 不可用时任务与事件缓冲按上限保留，聚合桶留在内存里等恢复
     return;
   }
-  ensure_metrics_columns();
   // 写失败时：连接已断开（db_.connected() 为假）就把这一批放回缓冲，重连后再写；
   // 连接还在说明是语句本身的错误，丢弃并计数，避免一条坏数据反复重试。
   auto lost = [this] { return !db_.connected(); };
@@ -267,9 +274,24 @@ void MysqlWriter::flush(int64_t now_wall_ms, int64_t now_mono_ms, bool all) {
     tasks_.restore(std::move(inserts));
     return;
   }
+  if (!retry_buckets_.empty() || agg_.open_buckets() > 0) {
+    if (!ensure_metrics_columns()) {
+      ++errors_;
+      if (err_log_.allow()) {
+        spdlog::warn("MySQL 指标列检查失败，保留聚合桶待重试: {}", db_.error());
+      }
+      return;
+    }
+  }
+  // last_batch_id 只能识别每个桶最近一次写入。先单独确认上一批，
+  // 否则同桶迟到样本会覆盖批次号，整条语句重放时两批都被再次累加。
+  if (!retry_buckets_.empty()) {
+    if (!exec("node_metrics_5m", sql_metrics(retry_buckets_), retry_buckets_.size()) && lost()) {
+      return;
+    }
+    retry_buckets_.clear();
+  }
   auto buckets = all ? agg_.take_all() : agg_.take_finished(now_wall_ms);
-  buckets.insert(buckets.begin(), retry_buckets_.begin(), retry_buckets_.end());
-  retry_buckets_.clear();
   if (!buckets.empty() && !exec("node_metrics_5m", sql_metrics(buckets), buckets.size()) && lost()) {
     retry_buckets_ = std::move(buckets);
   }

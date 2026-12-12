@@ -18,8 +18,10 @@ export const live = reactive({
 function loadToken() {
   const m = location.hash.match(/[?&]token=([^&]+)/);
   if (m) {
-    try { localStorage.setItem("lm_token", decodeURIComponent(m[1])); } catch {}
-    return decodeURIComponent(m[1]);
+    let token;
+    try { token = decodeURIComponent(m[1]); } catch { return ""; }
+    try { localStorage.setItem("lm_token", token); } catch {}
+    return token;
   }
   try { return localStorage.getItem("lm_token") || ""; } catch { return ""; }
 }
@@ -77,11 +79,13 @@ export function connect() {
   const sock = new WebSocket(url());
   ws = sock;
   sock.onopen = () => {
+    if (ws !== sock) return;
     attempt = 0;
     live.connects++;
     live.status = "open";
   };
   sock.onmessage = (m) => {
+    if (ws !== sock) return;
     const msg = JSON.parse(m.data);
     if (msg.type === "snapshot" || msg.type === "node_update") {
       live.nodes = msg.nodes;

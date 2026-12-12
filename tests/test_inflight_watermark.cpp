@@ -100,8 +100,16 @@ TEST(InflightWatermark, ExpiredIssuedLeaseStaysPendingUntilSettled) {
   s.set_snapshot_fence(4);
   ASSERT_TRUE(t.reconcile(s, &vanished));
   ASSERT_EQ(vanished.size(), 1U);
+  // 等待查询结果期间，允许其它尝试复用容量，但不能重发同一个键。
+  EXPECT_EQ(t.used(), 0U);
+  EXPECT_TRUE(t.contains({"job-1", 1}));
+  EXPECT_FALSE(t.reserve({"job-1", 1}, "replacement"));
+  EXPECT_TRUE(t.reserve({"job-1", 2}, "next"));
   // 权威确认并 settle 后不再重复报告
-  t.settle_task({"job-1", 1});
+  t.settle_task({{"job-1", 1}, "old-task"});
+  EXPECT_TRUE(t.contains({"job-1", 1}));
+  t.settle_task(vanished[0]);
+  EXPECT_FALSE(t.contains({"job-1", 1}));
   vanished.clear();
   s.set_snapshot_fence(5);
   ASSERT_TRUE(t.reconcile(s, &vanished));
