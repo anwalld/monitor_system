@@ -9,6 +9,17 @@
 
 #include "storage/mysql_writer.h"
 
+namespace lm::manager {
+
+// Simulate a lost acknowledgement without interrupting unrelated DB sessions.
+struct MysqlWriterTestPeer {
+  static MysqlClient& db(MysqlWriter& writer) { return writer.db_; }
+  static bool schema_checked(const MysqlWriter& writer) { return writer.schema_checked_; }
+  static const auto& retry(const MysqlWriter& writer) { return writer.retry_buckets_; }
+};
+
+}  // namespace lm::manager
+
 using namespace lm::manager;
 
 namespace {
@@ -146,7 +157,7 @@ TEST_F(MysqlWriterTest, FourTables) {
   EXPECT_EQ(r[2][1], "done");  // x：timeout → done
   EXPECT_EQ(r[2][7], "2027-01-15 08:05:01.000");
 
-  // 退出：未结束的桶也写出；同一桶再写一次覆盖而不重复
+  // 退出：未结束的桶也写出；同一桶后续重启再写入时按样本数加权合并，不覆盖先前样本
   w.flush(kBase + 308 * S, 0, true);
   r = q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1' ORDER BY bucket_start");
   ASSERT_EQ(r.size(), 2U);
@@ -155,7 +166,7 @@ TEST_F(MysqlWriterTest, FourTables) {
   w.flush(kBase + 309 * S, 0, true);
   r = q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1' ORDER BY bucket_start");
   ASSERT_EQ(r.size(), 2U);
-  EXPECT_EQ(r[1][0], "2");
+  EXPECT_EQ(r[1][0], "3");
 }
 
 TEST_F(MysqlWriterTest, LostConnectionKeepsBatchForRetry) {
@@ -165,9 +176,9 @@ TEST_F(MysqlWriterTest, LostConnectionKeepsBatchForRetry) {
   w.flush(kBase, 0, false);  // 建立连接
   ASSERT_EQ(w.errors(), 0U);
   // 掐掉写线程的连接（模拟 MySQL 重启 / 网络中断）
-  auto ids = q("SELECT id FROM information_schema.processlist WHERE user='" + opt_.db.user +
-               "' AND id <> CONNECTION_ID()");
-  for (const auto& r : ids) db_->exec("KILL " + r[0]);
+  auto id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
   w.consume({tc("k", TaskKind::kAllocated, kBase, true), tc("k", TaskKind::kSent, kBase + 1),
              pt(kBase + 1000, 0.5)});
   w.flush(kBase + 306 * S, 1, false);  // 连接已断：失败，这一批留在缓冲
@@ -180,6 +191,57 @@ TEST_F(MysqlWriterTest, LostConnectionKeepsBatchForRetry) {
   EXPECT_EQ(r[0][0], "received");
   EXPECT_EQ(r[0][1], "0");
   EXPECT_EQ(q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1'").size(), 1U);
+}
+
+TEST_F(MysqlWriterTest, LostSchemaQueryDoesNotMarkColumnsReady) {
+  MysqlQueue mq(64);
+  MysqlWriter w(mq, opt_);
+  ASSERT_TRUE(MysqlWriterTestPeer::db(w).ensure(0));
+  auto id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
+  w.consume({pt(kBase + S, 0.2)});
+  w.flush(kBase + 306 * S, 1, false);
+  EXPECT_FALSE(MysqlWriterTestPeer::schema_checked(w));
+  EXPECT_GT(w.errors(), 0U);
+  w.flush(kBase + 307 * S, 10000, false);
+  EXPECT_TRUE(MysqlWriterTestPeer::schema_checked(w));
+  const auto rows = q("SELECT samples FROM node_metrics_5m WHERE node_id='" + p_ + "w1'");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], "1");
+}
+
+TEST_F(MysqlWriterTest, RetryDoesNotMixLateSamplesForSameBucket) {
+  MysqlQueue mq(64);
+  MysqlWriter w(mq, opt_);
+  w.consume({pt(kBase + S, 0.2)});
+  w.flush(kBase + S, 0, false);
+  auto id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
+  w.flush(kBase + 306 * S, 1, false);
+  const auto& retry = MysqlWriterTestPeer::retry(w);
+  ASSERT_EQ(retry.size(), 1U);
+  // 模拟写入成功但响应丢失。此时同桶又到达一个迟到样本。
+  ASSERT_TRUE(db_->exec(w.sql_metrics(retry))) << db_->error();
+  w.consume({pt(kBase + 2 * S, 0.8)});
+  // 第二次重试前连接又断开。尚未确认的批次必须原样保留。
+  ASSERT_TRUE(MysqlWriterTestPeer::db(w).ensure(10000));
+  id = MysqlWriterTestPeer::db(w).query("SELECT CONNECTION_ID()");
+  ASSERT_TRUE(id && !id->empty());
+  ASSERT_TRUE(db_->exec("KILL " + id->at(0).at(0))) << db_->error();
+  w.flush(kBase + 307 * S, 10001, false);
+  ASSERT_FALSE(retry.empty());
+  const auto pending = retry.size();
+  // 再次模拟已提交但未收到确认，然后正常重放。
+  ASSERT_TRUE(db_->exec(w.sql_metrics(retry))) << db_->error();
+  w.flush(kBase + 308 * S, 20000, false);
+  EXPECT_EQ(pending, 1U);
+  EXPECT_TRUE(retry.empty());
+  const auto rows = q("SELECT samples, cpu_avg FROM node_metrics_5m WHERE node_id='" + p_ + "w1'");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], "2");
+  EXPECT_NEAR(std::stod(rows[0][1]), 0.5, 1e-5);
 }
 
 TEST_F(MysqlWriterTest, ThreadWritesAndUnreachableDoesNotBlock) {
@@ -213,6 +275,82 @@ TEST_F(MysqlWriterTest, ThreadWritesAndUnreachableDoesNotBlock) {
   w2.stop();
   EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(3));
   EXPECT_EQ(w2.rows_written(), 0U);
+}
+
+TEST_F(MysqlWriterTest, MetricsBatchIdempotentAndNetWeightedMerge) {
+  MysqlQueue mq(64);
+  MysqlWriter w(mq, opt_);
+  // 保留一个未结束的桶，触发旧表的列检查。
+  w.consume({pt(kBase, 0.2)});
+  w.flush(kBase, 0, false);
+
+  // 批 1：100 样本，1 有效网络样本（RTT 10ms）
+  MetricsRow b1;
+  b1.node_id = p_ + "wm";
+  b1.bucket_start_ms = kBase;
+  b1.cpu_avg = 0.2;
+  b1.cpu_max = 0.4;
+  b1.mem_avail_min = 0.6;
+  b1.net_rtt_avg_ms = 10.0;
+  b1.net_timeout_rate = 0.0;
+  b1.net_retrans_rate = 0.0;
+  b1.score_avg = 0.8;
+  b1.samples = 100;
+  b1.net_samples = 1;
+  b1.batch_id = p_ + "batch-1";
+
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b1}))) << db_->error();
+  // 同一批次重复写入（模拟断线重试）必须完全幂等
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b1}))) << db_->error();
+  auto r = q("SELECT samples, net_samples, ROUND(net_rtt_avg_ms, 3) FROM node_metrics_5m "
+             "WHERE node_id='" + p_ + "wm' AND bucket_start='2027-01-15 08:00:00'");
+  ASSERT_EQ(r.size(), 1U);
+  EXPECT_EQ(r[0][0], "100");
+  EXPECT_EQ(r[0][1], "1");
+  EXPECT_EQ(r[0][2], "10");
+
+  // 批 2：10 样本，10 有效网络样本（RTT 20ms）-> 按 net_samples 加权应为 (10*1+20*10)/11 ≈ 19.091
+  MetricsRow b2 = b1;
+  b2.cpu_avg = 0.8;
+  b2.cpu_max = 0.9;
+  b2.mem_avail_min = 0.5;
+  b2.net_rtt_avg_ms = 20.0;
+  b2.samples = 10;
+  b2.net_samples = 10;
+  b2.batch_id = p_ + "batch-2";
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b2}))) << db_->error();
+  // 批 2 重试同样幂等
+  ASSERT_TRUE(db_->exec(w.sql_metrics({b2}))) << db_->error();
+  r = q("SELECT samples, net_samples, ROUND(net_rtt_avg_ms, 3), ROUND(cpu_max, 3), ROUND(mem_avail_min, 3) "
+        "FROM node_metrics_5m WHERE node_id='" + p_ + "wm' AND bucket_start='2027-01-15 08:00:00'");
+  ASSERT_EQ(r.size(), 1U);
+  EXPECT_EQ(r[0][0], "110");
+  EXPECT_EQ(r[0][1], "11");
+  EXPECT_NEAR(std::stod(r[0][2]), 210.0 / 11.0, 0.01);
+  EXPECT_EQ(r[0][3], "0.9");
+  EXPECT_EQ(r[0][4], "0.5");
+
+  // 全无有效网络样本的跨批合并仍为 NULL
+  MetricsRow n1;
+  n1.node_id = p_ + "wm";
+  n1.bucket_start_ms = kBase + 300 * S;
+  n1.cpu_avg = 0.3;
+  n1.cpu_max = 0.3;
+  n1.mem_avail_min = 0.7;
+  n1.score_avg = 0.7;
+  n1.samples = 5;
+  n1.net_samples = 0;
+  n1.batch_id = p_ + "nonet-1";
+  MetricsRow n2 = n1;
+  n2.batch_id = p_ + "nonet-2";
+  ASSERT_TRUE(db_->exec(w.sql_metrics({n1}))) << db_->error();
+  ASSERT_TRUE(db_->exec(w.sql_metrics({n2}))) << db_->error();
+  r = q("SELECT samples, net_samples, net_rtt_avg_ms IS NULL FROM node_metrics_5m "
+        "WHERE node_id='" + p_ + "wm' AND bucket_start='2027-01-15 08:05:00'");
+  ASSERT_EQ(r.size(), 1U);
+  EXPECT_EQ(r[0][0], "10");
+  EXPECT_EQ(r[0][1], "0");
+  EXPECT_EQ(r[0][2], "1");
 }
 
 }  // namespace

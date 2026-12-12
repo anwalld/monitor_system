@@ -61,12 +61,15 @@ class MysqlWriter {
   std::string sql_task_update(const TaskRow& r) const;
 
  private:
+  friend struct MysqlWriterTestPeer;
   void run();
+  bool ensure_metrics_columns();
   bool exec(const char* what, const std::string& sql, std::size_t rows);
 
   MysqlQueue& queue_;
   const Options opt_;
   MysqlClient db_;
+  bool schema_checked_ = false;
   MetricsAggregator agg_;
   TaskMerger tasks_;
   std::vector<NodeEvent> events_;

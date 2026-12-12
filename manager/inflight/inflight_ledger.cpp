@@ -5,7 +5,8 @@
 
 namespace lm::manager {
 
-bool TicketOccupancy::reconcile(const AdmissionSnapshot& s) {
+bool TicketOccupancy::reconcile(const AdmissionSnapshot& s,
+                                std::vector<TrackedTask>* vanished_tasks) {
   if (!s.worker_incarnation() || !s.snapshot_fence() || retired_.count(s.worker_incarnation())) return false;
   const bool changed = incarnation_ != s.worker_incarnation();
   if (!changed && (s.snapshot_fence() <= fence_ || s.covered_event_seq() < event_ || s.covered_event_seq() < covered_ ||
@@ -33,7 +34,21 @@ bool TicketOccupancy::reconcile(const AdmissionSnapshot& s) {
   limit_ = s.max_concurrent();
   members_ = std::move(snapshot);
   ready_ = true;
+  if (vanished_tasks) {
+    for (const auto& [key, tid] : tracked_tasks_) {
+      if (!members_.count(key) && !reservations_.count(key)) {
+        vanished_tasks->push_back(TrackedTask{key, tid});
+      }
+    }
+  }
   return true;
+}
+
+void TicketOccupancy::settle_task_by_id(const std::string& task_id) {
+  for (auto it = tracked_tasks_.begin(); it != tracked_tasks_.end();) {
+    if (it->second == task_id) it = tracked_tasks_.erase(it);
+    else ++it;
+  }
 }
 
 bool TicketOccupancy::event(uint64_t incarnation, uint64_t sequence) {
@@ -54,16 +69,22 @@ size_t TicketOccupancy::used() const {
   return count;
 }
 
-bool TicketOccupancy::reserve(const Key& key) {
-  return !full() && !members_.count(key) && reservations_.emplace(key, Pending{Reservation::InFlight, fence_}).second;
+bool TicketOccupancy::reserve(const Key& key, std::string task_id) {
+  return !full() && !contains(key) &&
+         reservations_.emplace(key, Pending{Reservation::InFlight, fence_, std::move(task_id)}).second;
 }
 
 void TicketOccupancy::finish(const Key& key, bool issued, bool definite) {
   auto it = reservations_.find(key);
   if (it == reservations_.end()) return;
-  if (issued) it->second.state = Reservation::Issued;
-  else if (definite) reservations_.erase(it);
-  else it->second.state = Reservation::Unknown;
+  if (issued) {
+    it->second.state = Reservation::Issued;
+    if (!it->second.task_id.empty()) tracked_tasks_[key] = it->second.task_id;
+  } else if (definite) {
+    reservations_.erase(it);
+  } else {
+    it->second.state = Reservation::Unknown;
+  }
 }
 
 

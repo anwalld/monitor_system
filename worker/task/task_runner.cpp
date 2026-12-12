@@ -151,7 +151,7 @@ RunResult run_task(const RunSpec& spec, const std::function<bool()>& cancelled) 
   int status = 0;
   int64_t reaped_at = 0;
   constexpr int64_t kDrainGraceMs = 100;  // 主进程退出后再等多久收尾输出
-  while (!eof) {
+  while (!eof || !reaped) {
     const int64_t now = now_ms();
     if (!reaped) {
       const pid_t w = ::waitpid(pid, &status, WNOHANG);
@@ -159,10 +159,11 @@ RunResult run_task(const RunSpec& spec, const std::function<bool()>& cancelled) 
         reaped = true;
         reaped_at = now;
         res.exec_ms = static_cast<uint32_t>(now - start);
+        if (eof) break;
       }
     }
     // 主进程已退出但孙进程还占着输出（例如后台进程）：短暂收尾后整组杀掉，任务以主进程为准
-    if (reaped && now - reaped_at >= kDrainGraceMs) {
+    if (reaped && !eof && now - reaped_at >= kDrainGraceMs) {
       ::kill(-pid, SIGKILL);
       break;
     }
@@ -178,11 +179,16 @@ RunResult run_task(const RunSpec& spec, const std::function<bool()>& cancelled) 
     if (!killed && !reaped) {
       wait_ms = static_cast<int>(std::min<int64_t>(20, std::max<int64_t>(0, deadline - now)));
     }
+    if (eof) {
+      ::poll(nullptr, 0, wait_ms > 0 ? wait_ms : 1);
+      continue;
+    }
     pollfd p{fds[0], POLLIN, 0};
     const int pr = ::poll(&p, 1, wait_ms);
     if (pr < 0) {
       if (errno == EINTR) continue;
-      break;
+      eof = true;
+      continue;
     }
     if (pr == 0) continue;
     const ssize_t n = ::read(fds[0], buf, sizeof(buf));
@@ -191,7 +197,7 @@ RunResult run_task(const RunSpec& spec, const std::function<bool()>& cancelled) 
     } else if (n == 0) {
       eof = true;  // 所有写端（含孙进程）都已关闭
     } else if (errno != EINTR && errno != EAGAIN) {
-      break;
+      eof = true;
     }
   }
   ::close(fds[0]);

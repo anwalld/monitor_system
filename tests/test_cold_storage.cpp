@@ -69,6 +69,10 @@ TEST(MetricsAggregator, SpecExampleAndMissingColumns) {
   const auto& r2 = rows[0].node_id == "w1" ? rows[1] : rows[0];
   EXPECT_EQ(r.bucket_start_ms, kBase);
   EXPECT_EQ(r.samples, 3);
+  EXPECT_EQ(r.net_samples, 2);
+  EXPECT_FALSE(r.batch_id.empty());
+  EXPECT_NE(r.batch_id, r2.batch_id);
+  EXPECT_EQ(r2.net_samples, 0);
   EXPECT_NEAR(r.cpu_avg, 0.5, 1e-12);
   EXPECT_NEAR(r.cpu_max, 0.9, 1e-12);
   EXPECT_NEAR(r.mem_avail_min, 0.3, 1e-12);
@@ -298,14 +302,18 @@ TEST(MysqlSql, Statements) {
   m.mem_avail_min = 0.3;
   m.score_avg = 0.7;
   m.samples = 300;
+  m.net_samples = 12;
+  m.batch_id = "b-1";
   m.net_rtt_avg_ms = 3;
   m.net_timeout_rate = 0.2;
   m.net_retrans_rate = std::nan("");  // NaN 写 NULL
   const auto sm = w.sql_metrics({m});
-  EXPECT_NE(sm.find("('w1','2027-01-15 08:00:00',0.5,0.9,NULL,0.3,3,0.2,NULL,0.7,300)"),
+  EXPECT_NE(sm.find("('w1','2027-01-15 08:00:00',0.5,0.9,NULL,0.3,3,0.2,NULL,0.7,300,12,'b-1')"),
             std::string::npos)
       << sm;
   EXPECT_NE(sm.find("ON DUPLICATE KEY UPDATE"), std::string::npos);
+  EXPECT_NE(sm.find("last_batch_id=VALUES(last_batch_id)"), std::string::npos);
+  EXPECT_NE(sm.find("net_samples+VALUES(net_samples)"), std::string::npos);
 
   NodeEvent e;
   e.node_id = "w'1";

@@ -68,7 +68,14 @@ class Service:
         # M9
         self.tools = Tools(cfg, redis, mysql, clock)
         self.predictor = Predictor.from_cfg(cfg.predict)
-        self.pusher = Pusher(cfg.predict.manager_addr, cfg.predict.rpc_timeout_s)
+        self.pusher = Pusher(
+            cfg.predict.manager_addr,
+            cfg.predict.rpc_timeout_s,
+            tls_ca=cfg.predict.tls_ca,
+            tls_cert=cfg.predict.tls_cert,
+            tls_key=cfg.predict.tls_key,
+            tls_server_name=cfg.predict.tls_server_name,
+        )
         self.reporter = Reporter(cfg, mysql, llm, clock)
         self.push_ok = 0
         self.push_fail = 0
@@ -313,15 +320,22 @@ class Service:
             self.pending_rows.append(row)
             return None
 
+    async def flush_pending_once(self) -> int:
+        flushed = 0
+        while self.pending_rows:
+            row = self.pending_rows.popleft()
+            try:
+                await self.mysql.insert_diagnosis(row["node"], row["ts_ms"], row["severity"], row["anomaly"],
+                                                  row["report"], row["model"], row["tokens"])
+            except Exception:
+                if self.pending_rows.maxlen is None or len(self.pending_rows) < self.pending_rows.maxlen:
+                    self.pending_rows.appendleft(row)
+                break
+            flushed += 1
+            log.info("补写诊断 %s 成功，剩 %d 条", row["node"], len(self.pending_rows))
+        return flushed
+
     async def run_flush(self) -> None:
         while self._running:
             await asyncio.sleep(5)
-            while self.pending_rows:
-                row = self.pending_rows[0]
-                try:
-                    await self.mysql.insert_diagnosis(row["node"], row["ts_ms"], row["severity"], row["anomaly"],
-                                                      row["report"], row["model"], row["tokens"])
-                except Exception:
-                    break
-                self.pending_rows.popleft()
-                log.info("补写诊断 %s 成功，剩 %d 条", row["node"], len(self.pending_rows))
+            await self.flush_pending_once()

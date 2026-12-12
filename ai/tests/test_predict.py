@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from fakes import FakeMySQL, FakeRedis
+from lmai.config import from_dict
 from lmai.detector import Detector
 from lmai.diagnosis import Service
 from lmai.llm import LlmClient
@@ -141,3 +142,64 @@ async def test_pusher_grpc_roundtrip():
     assert got[0].items[0].node_id == "w1" and got[0].items[0].factor == pytest.approx(0.75)
     with pytest.raises(Exception):
         await asyncio.wait_for(Pusher("127.0.0.1:1", 0.3).push([], 0, 1), 5)
+
+
+def test_predict_tls_config_validation():
+    with pytest.raises(ValueError, match="predict TLS"):
+        from_dict({"predict": {"tls_ca": "/tmp/ca.crt"}}, env={})
+    cfg = from_dict(
+        {"predict": {"tls_ca": "/a", "tls_cert": "/b", "tls_key": "/c", "tls_server_name": "mgr"}},
+        env={},
+    )
+    assert (cfg.predict.tls_ca, cfg.predict.tls_cert, cfg.predict.tls_key, cfg.predict.tls_server_name) == (
+        "/a",
+        "/b",
+        "/c",
+        "mgr",
+    )
+
+
+async def test_diagnosis_flush_does_not_drop_next_row_when_queue_full():
+    from collections import deque
+
+    cfg = from_dict({}, env={})
+    inserted: list[str] = []
+    fail_once = {"flag": False}
+
+    class SlowMySQL(FakeMySQL):
+        async def insert_diagnosis(self, node, ts_ms, severity, anomaly, report, model, tokens):
+            if fail_once["flag"]:
+                fail_once["flag"] = False
+                raise RuntimeError("db down")
+            if node == "n1":
+                # 模拟异步写入期间有新记录涌入并填满队列
+                svc.pending_rows.append(
+                    {"node": "n3", "ts_ms": 3, "severity": "info", "anomaly": {}, "report": {}, "model": "m", "tokens": {}}
+                )
+            inserted.append(node)
+            return len(inserted)
+
+    r = FakeRedis()
+    llm = LlmClient(cfg.llm, r.get_selection, r)
+    svc = Service(cfg, r, SlowMySQL(), llm, Detector(cfg.detect))
+    svc.pending_rows = deque(
+        [
+            {"node": "n1", "ts_ms": 1, "severity": "info", "anomaly": {}, "report": {}, "model": "m", "tokens": {}},
+            {"node": "n2", "ts_ms": 2, "severity": "info", "anomaly": {}, "report": {}, "model": "m", "tokens": {}},
+        ],
+        maxlen=2,
+    )
+    flushed = await svc.flush_pending_once()
+    assert flushed == 3
+    assert inserted == ["n1", "n2", "n3"]
+    assert len(svc.pending_rows) == 0
+
+    # 写入失败时放回队首等待重试
+    svc.pending_rows.append(
+        {"node": "n4", "ts_ms": 4, "severity": "info", "anomaly": {}, "report": {}, "model": "m", "tokens": {}}
+    )
+    fail_once["flag"] = True
+    assert await svc.flush_pending_once() == 0
+    assert [r["node"] for r in svc.pending_rows] == ["n4"]
+    assert await svc.flush_pending_once() == 1
+    assert inserted[-1] == "n4"

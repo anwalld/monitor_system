@@ -53,6 +53,7 @@ class AdmissionController {
   mutable std::mutex mu_;
   std::map<Key, Lease> leases_;
   std::map<Key, Attempt> attempts_;
+  std::map<Key, AdmissionSnapshot::Member::State> active_attempts_;  // 仅保存 RUNNING / FROZEN，避免 snapshot 扫描终态历史
   unsigned occupied_ = 0;
 };
 

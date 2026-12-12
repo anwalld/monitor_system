@@ -187,9 +187,13 @@ class NodeTable {
   // 选择并记账（一次加锁）。选中时 task_id 记入在途账（状态 ALLOCATED）。
   SelectResult allocate(int64_t now_mono_ms, double u, const std::string& task_id,
                         uint64_t input_bytes, Policy policy = Policy::kScore);
-  bool reconcile_ticket(const AdmissionSnapshot&);
+  bool reconcile_ticket(const AdmissionSnapshot&,
+                        std::vector<TicketOccupancy::TrackedTask>* vanished_tasks = nullptr);
+  void settle_ticket_task(const std::string& node_id, const TicketOccupancy::TrackedTask& task);
+  void settle_ticket_task_id(const std::string& node_id, const std::string& task_id);
   bool ticket_event(const std::string&, uint64_t incarnation, uint64_t sequence);
-  SelectResult reserve_ticket(int64_t now, double u, const TicketOccupancy::Key&);
+  SelectResult reserve_ticket(int64_t now, double u, const TicketOccupancy::Key&,
+                              const std::string& task_id = {});
   bool finish_ticket(const std::string&, uint64_t incarnation, const TicketOccupancy::Key&,
                      bool issued, bool definite);
   InflightLedger::MarkResult mark_sent(const std::string& task_id, int64_t now_mono_ms);

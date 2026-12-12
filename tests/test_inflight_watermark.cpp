@@ -77,4 +77,42 @@ TEST(InflightWatermark, SnapshotCannotReleaseInFlightReservation) {
   ASSERT_TRUE(t.reconcile(s));
   EXPECT_EQ(t.used(), 0u);
 }
+
+TEST(InflightWatermark, ExpiredIssuedLeaseStaysPendingUntilSettled) {
+  TicketOccupancy t;
+  auto s = snapshot(9, 0);
+  ASSERT_TRUE(t.reconcile(s));
+  ASSERT_TRUE(t.reserve({"job-1", 1}, "task-42"));
+  t.finish({"job-1", 1}, true, false);
+  // 租约尚未过期（仍在快照中）时不报告消失
+  s.set_snapshot_fence(2);
+  member(s, "job-1", AdmissionSnapshot::Member::RESERVED);
+  std::vector<TicketOccupancy::TrackedTask> vanished;
+  ASSERT_TRUE(t.reconcile(s, &vanished));
+  EXPECT_TRUE(vanished.empty());
+  // 租约从快照消失后报告待确认；未显式 settle 前保持待确认
+  s.clear_members();
+  s.set_snapshot_fence(3);
+  ASSERT_TRUE(t.reconcile(s, &vanished));
+  ASSERT_EQ(vanished.size(), 1U);
+  EXPECT_EQ(vanished[0].task_id, "task-42");
+  vanished.clear();
+  s.set_snapshot_fence(4);
+  ASSERT_TRUE(t.reconcile(s, &vanished));
+  ASSERT_EQ(vanished.size(), 1U);
+  // 等待查询结果期间，允许其它尝试复用容量，但不能重发同一个键。
+  EXPECT_EQ(t.used(), 0U);
+  EXPECT_TRUE(t.contains({"job-1", 1}));
+  EXPECT_FALSE(t.reserve({"job-1", 1}, "replacement"));
+  EXPECT_TRUE(t.reserve({"job-1", 2}, "next"));
+  // 权威确认并 settle 后不再重复报告
+  t.settle_task({{"job-1", 1}, "old-task"});
+  EXPECT_TRUE(t.contains({"job-1", 1}));
+  t.settle_task(vanished[0]);
+  EXPECT_FALSE(t.contains({"job-1", 1}));
+  vanished.clear();
+  s.set_snapshot_fence(5);
+  ASSERT_TRUE(t.reconcile(s, &vanished));
+  EXPECT_TRUE(vanished.empty());
+}
 }  // namespace

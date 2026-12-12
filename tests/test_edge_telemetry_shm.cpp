@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -32,10 +33,19 @@ TEST(EdgeTelemetryShm, ConcurrentWriterNeverTears) {
   while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
   int successful = 0;
   int torn = 0;
-  for (int i = 0; i < 100000; ++i) {
+  // A busy seqlock can exhaust its bounded retries. Under TSan, 100k
+  // attempts may yield too few snapshots. Keep the same minimum load and
+  // sample target, allowing bounded extra attempts while the writer runs.
+  constexpr int kMinReads = 1001;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  uint64_t first_generation = 0;
+  uint64_t last_generation = 0;
+  for (int i = 0; i < 100000 || ((successful < kMinReads || first_generation == last_generation) &&
+                               std::chrono::steady_clock::now() < deadline); ++i) {
     lm_edge_telemetry_shm out{};
     if (!lm::read_edge_telemetry(page, out)) continue;
-    ++successful;
+    if (++successful == 1) first_generation = out.runq_sample_mono_ns;
+    last_generation = out.runq_sample_mono_ns;
     if (out.runq_sample_mono_ns == 0 || out.nics[3].sample_mono_ns != out.runq_sample_mono_ns * 7 ||
         (out.seq & 1u)) {
       ++torn;
@@ -43,7 +53,8 @@ TEST(EdgeTelemetryShm, ConcurrentWriterNeverTears) {
   }
   stop.store(true, std::memory_order_relaxed);
   writer.join();
-  EXPECT_GT(successful, 1000);
+  EXPECT_GE(successful, kMinReads);
+  EXPECT_GT(last_generation, first_generation);
   EXPECT_EQ(torn, 0);
 }
 

@@ -1,8 +1,21 @@
 #include "metrics_agg.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <random>
 
 namespace lm::manager {
+
+MetricsAggregator::MetricsAggregator(int64_t bucket_ms, int64_t grace_ms)
+    : bucket_ms_(bucket_ms), grace_ms_(grace_ms) {
+  std::random_device rd;
+  const uint64_t hi = static_cast<uint64_t>(rd());
+  const uint64_t lo = static_cast<uint64_t>(rd());
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%08llx%08llx", static_cast<unsigned long long>(hi),
+                static_cast<unsigned long long>(lo));
+  batch_prefix_ = buf;
+}
 
 void MetricsAggregator::add(const MetricPoint& p) {
   Acc& a = acc_[{p.node_id, bucket_of(p.ts_ms)}];
@@ -29,6 +42,8 @@ MetricsRow MetricsAggregator::finish(const std::pair<std::string, int64_t>& key,
   r.node_id = key.first;
   r.bucket_start_ms = key.second;
   r.samples = a.n;
+  r.net_samples = a.net_n;
+  r.batch_id = batch_prefix_ + "-" + std::to_string(++batch_seq_);
   r.cpu_avg = a.cpu_sum / a.n;
   r.cpu_max = a.cpu_max;
   r.runq_p99_max_us = a.runq_max;

@@ -5,6 +5,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include <grpcpp/grpcpp.h>
 #include "monitor.grpc.pb.h"
@@ -23,18 +28,26 @@ class CollectorService final : public lm::Collector::Service {
   grpc::Status OnTaskEvent(grpc::ServerContext* ctx, const lm::TaskEvent* req,
                            lm::Ack* resp) override;
 
+  using WorkerAddrResolver =
+      std::function<std::string(const std::string& node_id, const std::string& ip, uint16_t port)>;
+
   void set_admission_credentials(std::shared_ptr<grpc::ChannelCredentials> c) { creds_ = std::move(c); }
+  void set_worker_addr_resolver(WorkerAddrResolver r) { worker_addr_resolver_ = std::move(r); }
   void set_task_sink(TaskSink s) { task_sink_ = std::move(s); }
 
   uint64_t accepted() const { return accepted_.load(); }
   uint64_t stale() const { return stale_.load(); }
 
  private:
+  std::shared_ptr<std::mutex> snapshot_mutex_for(const std::string& node_id);
+
   NodeTable& table_;
   BoundedQueue<AcceptedSample>& queue_;
   TaskSink task_sink_;
   std::shared_ptr<grpc::ChannelCredentials> creds_;
-  std::mutex snapshot_mu_;  // Serializes challenge/installation, not under NodeTable::mu_.
+  WorkerAddrResolver worker_addr_resolver_;
+  std::mutex snapshot_map_mu_;
+  std::unordered_map<std::string, std::shared_ptr<std::mutex>> node_snapshot_mus_;
   std::atomic<uint64_t> accepted_{0};
   std::atomic<uint64_t> stale_{0};
 };

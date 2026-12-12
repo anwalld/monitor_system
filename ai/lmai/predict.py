@@ -151,11 +151,23 @@ class Predictor:
 
 
 class Pusher:
-    """Advisor.PushPredictions 客户端（grpc.aio，懒连接）。"""
+    """Advisor.PushPredictions 客户端（grpc.aio，懒连接；支持 mTLS）。"""
 
-    def __init__(self, addr: str, timeout_s: float = 2):
+    def __init__(
+        self,
+        addr: str,
+        timeout_s: float = 2,
+        tls_ca: str = "",
+        tls_cert: str = "",
+        tls_key: str = "",
+        tls_server_name: str = "",
+    ):
         self.addr = addr
         self.timeout_s = timeout_s
+        self.tls_ca = tls_ca
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
+        self.tls_server_name = tls_server_name
         self._stub: Any = None
         self._channel: Any = None
 
@@ -164,7 +176,24 @@ class Pusher:
             import grpc  # noqa: PLC0415  延迟导入：纯计算部分不依赖 grpc
 
             from .pb import advisor_pb2_grpc  # noqa: PLC0415
-            self._channel = grpc.aio.insecure_channel(self.addr)
+            if self.tls_ca or self.tls_cert or self.tls_key:
+                if not (self.tls_ca and self.tls_cert and self.tls_key):
+                    raise ValueError("predict mTLS 需要同时配置 tls_ca、tls_cert、tls_key")
+                with open(self.tls_ca, "rb") as f:
+                    ca_pem = f.read()
+                with open(self.tls_cert, "rb") as f:
+                    cert_pem = f.read()
+                with open(self.tls_key, "rb") as f:
+                    key_pem = f.read()
+                creds = grpc.ssl_channel_credentials(
+                    root_certificates=ca_pem,
+                    private_key=key_pem,
+                    certificate_chain=cert_pem,
+                )
+                opts = [("grpc.ssl_target_name_override", self.tls_server_name)] if self.tls_server_name else None
+                self._channel = grpc.aio.secure_channel(self.addr, creds, options=opts)
+            else:
+                self._channel = grpc.aio.insecure_channel(self.addr)
             self._stub = advisor_pb2_grpc.AdvisorStub(self._channel)
         return self._stub
 

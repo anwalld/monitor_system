@@ -56,7 +56,7 @@ grpc::Status SchedulerService::Allocate(grpc::ServerContext* ctx, const lm::Allo
   } else if (!req->task_fingerprint().empty()) {
     return {grpc::StatusCode::FAILED_PRECONDITION, "ticket mode disabled"};
   }
-  const SelectResult r = ticket_mode ? table_.reserve_ticket(lm::mono_ms(), u, key)
+  const SelectResult r = ticket_mode ? table_.reserve_ticket(lm::mono_ms(), u, key, task_id)
                                      : table_.allocate(lm::mono_ms(), u, task_id, req->input_bytes(), *policy);
   if (!r.pick) {
     rejected_.fetch_add(1, std::memory_order_relaxed);

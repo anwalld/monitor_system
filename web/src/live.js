@@ -18,8 +18,10 @@ export const live = reactive({
 function loadToken() {
   const m = location.hash.match(/[?&]token=([^&]+)/);
   if (m) {
-    try { localStorage.setItem("lm_token", decodeURIComponent(m[1])); } catch {}
-    return decodeURIComponent(m[1]);
+    let token;
+    try { token = decodeURIComponent(m[1]); } catch { return ""; }
+    try { localStorage.setItem("lm_token", token); } catch {}
+    return token;
   }
   try { return localStorage.getItem("lm_token") || ""; } catch { return ""; }
 }
@@ -77,11 +79,13 @@ export function connect() {
   const sock = new WebSocket(url());
   ws = sock;
   sock.onopen = () => {
+    if (ws !== sock) return;
     attempt = 0;
     live.connects++;
     live.status = "open";
   };
   sock.onmessage = (m) => {
+    if (ws !== sock) return;
     const msg = JSON.parse(m.data);
     if (msg.type === "snapshot" || msg.type === "node_update") {
       live.nodes = msg.nodes;
@@ -120,13 +124,14 @@ export function reconnectNow() {
 }
 
 // REST。出错时抛出的 Error 带 status（网络错误为 0）和服务端的 detail
-export async function api(path, { method = "GET", body } = {}) {
+export async function api(path, { method = "GET", body, signal } = {}) {
   const headers = live.token ? { Authorization: `Bearer ${live.token}` } : {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let r;
   try {
-    r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
   } catch (e) {
+    if (e?.name === "AbortError") throw Object.assign(new Error("aborted"), { status: 0, aborted: true });
     throw Object.assign(new Error(`网络错误：${e.message}`), { status: 0 });
   }
   if (r.status === 401) {

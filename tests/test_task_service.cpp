@@ -13,7 +13,9 @@
 #include <vector>
 
 #include "event_sender.h"
+#include "lm/task_fingerprint.h"
 #include "task_service.h"
+#include "test_tls_helper.h"
 #include "collector/cpu_source.h"
 
 using namespace lm::worker;
@@ -328,6 +330,179 @@ TEST(TaskService, Probe) {
   lm::ProbeResp resp;
   ASSERT_TRUE(h.stub->Probe(&ctx, req, &resp).ok());
   EXPECT_EQ(resp.seq(), 42U);
+}
+
+TEST(TaskConfig, TicketModeRejectsLegacyTokenFromYamlAndEnv) {
+  const char* ticket_yaml = R"(
+task:
+  enabled: true
+  require_ticket: true
+  ledger_path: /tmp/test-ledger
+admission_tls:
+  manager_identity: test-manager
+)";
+  const char* both_yaml = R"(
+task:
+  enabled: true
+  require_ticket: true
+  token: yaml-secret-value
+  ledger_path: /tmp/test-ledger
+admission_tls:
+  manager_identity: test-manager
+)";
+  const char* legacy_yaml = R"(
+task:
+  enabled: true
+  token: yaml-secret-value
+)";
+
+  // 1. 票据模式无 env token -> 通过
+  {
+    auto c = TaskConfig::parse(lm::Config::load_string(ticket_yaml), 2, nullptr);
+    EXPECT_TRUE(c.require_ticket);
+    EXPECT_TRUE(c.token.empty());
+  }
+  // 2. 票据模式空 env token -> 通过
+  {
+    auto c = TaskConfig::parse(lm::Config::load_string(ticket_yaml), 2, "");
+    EXPECT_TRUE(c.require_ticket);
+    EXPECT_TRUE(c.token.empty());
+  }
+  // 3. 票据模式 YAML 带旧 token -> 报错且不打印 token
+  try {
+    (void)TaskConfig::parse(lm::Config::load_string(both_yaml), 2, nullptr);
+    FAIL() << "expected ConfigError for YAML legacy token in ticket mode";
+  } catch (const lm::ConfigError& e) {
+    const std::string msg = e.what();
+    EXPECT_NE(msg.find("task.token"), std::string::npos);
+    EXPECT_EQ(msg.find("yaml-secret-value"), std::string::npos);
+  }
+  // 4. 票据模式非空 env token -> 报错且不打印 token
+  try {
+    (void)TaskConfig::parse(lm::Config::load_string(ticket_yaml), 2, "env-secret-value");
+    FAIL() << "expected ConfigError for env legacy token in ticket mode";
+  } catch (const lm::ConfigError& e) {
+    const std::string msg = e.what();
+    EXPECT_NE(msg.find("LM_TASK_TOKEN"), std::string::npos);
+    EXPECT_EQ(msg.find("env-secret-value"), std::string::npos);
+  }
+  // 5. 旧模式非空 env token 覆盖 YAML
+  {
+    auto c = TaskConfig::parse(lm::Config::load_string(legacy_yaml), 2, "env-secret-value");
+    EXPECT_FALSE(c.require_ticket);
+    EXPECT_EQ(c.token, "env-secret-value");
+  }
+  // 6. 旧模式空 env token 保留 YAML
+  {
+    auto c = TaskConfig::parse(lm::Config::load_string(legacy_yaml), 2, "");
+    EXPECT_FALSE(c.require_ticket);
+    EXPECT_EQ(c.token, "yaml-secret-value");
+  }
+}
+
+TEST(TaskService, TicketModeStartsWithoutLegacyTokenAndAcceptsSignedTicket) {
+  lm::test::TempMtlsBundle tls("worker_ticket");
+  const auto ledger = (tls.dir() / "ledger.bin").string();
+  const std::string yaml =
+      "task:\n"
+      "  enabled: true\n"
+      "  require_ticket: true\n"
+      "  ledger_path: " + ledger + "\n"
+      "  max_concurrent: 2\n"
+      "  allowed_commands:\n"
+      "    - /bin/sh\n"
+      "admission_tls:\n"
+      "  manager_identity: manager.test\n";
+
+  // 残留 LM_TASK_TOKEN 时启动阶段解析即报错
+  EXPECT_THROW((void)TaskConfig::parse(lm::Config::load_string(yaml), 2, "stale-env-token"),
+               lm::ConfigError);
+
+  // 清除环境变量后正常启动 mTLS Worker 并仅凭证书+票据完成 Submit
+  std::filesystem::permissions(tls.dir(), std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace);
+  {
+    std::ofstream create_ledger(ledger, std::ios::binary);
+    ASSERT_TRUE(create_ledger.good());
+  }
+  std::filesystem::permissions(ledger,
+                               std::filesystem::perms::owner_read |
+                                   std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::replace);
+  TaskConfig cfg = TaskConfig::parse(lm::Config::load_string(yaml), 2, "");
+  cfg.node_id = "worker-a.test";
+  cfg.incarnation = 77;
+
+  EventSender events([](const lm::TaskEvent&, std::chrono::milliseconds) { return grpc::Status::OK; },
+                     fast());
+  events.start();
+  TaskService svc(cfg, events);
+
+  const auto worker_tls = tls.issue("worker-a.test");
+  const auto manager_tls = tls.issue("manager.test");
+  const auto submitter_tls = tls.issue("submitter.test");
+
+  int port = 0;
+  grpc::ServerBuilder b;
+  b.AddListeningPort("127.0.0.1:0", worker_tls.server(), &port);
+  b.RegisterService(&svc);
+  auto server = b.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+
+  grpc::ChannelArguments args;
+  args.SetSslTargetNameOverride("worker-a.test");
+  const std::string addr = "127.0.0.1:" + std::to_string(port);
+  auto mgr_stub = lm::WorkerTask::NewStub(
+      grpc::CreateCustomChannel(addr, manager_tls.channel(), args));
+  auto sub_stub = lm::WorkerTask::NewStub(
+      grpc::CreateCustomChannel(addr, submitter_tls.channel(), args));
+
+  // Manager 拉取快照获取 snapshot_fence
+  lm::AdmissionSnapshotReq snap_req;
+  snap_req.set_challenge(std::string(24, 'x'));
+  lm::AdmissionSnapshot snap;
+  {
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(mgr_stub->GetAdmissionSnapshot(&ctx, snap_req, &snap).ok());
+  }
+
+  lm::TaskReq task_req;
+  task_req.set_task_id("task-1");
+  task_req.set_job_id("job-1");
+  task_req.set_attempt_id(1);
+  task_req.set_command("/bin/sh");
+  task_req.add_args("-c");
+  task_req.add_args("echo ok");
+
+  // Manager 签发租约票据
+  lm::IssueLeaseReq lease_req;
+  lease_req.set_task_id("task-1");
+  lease_req.set_job_id("job-1");
+  lease_req.set_attempt_id(1);
+  lease_req.set_task_fingerprint(lm::task_fingerprint(task_req));
+  lease_req.set_submitter_identity("submitter.test");
+  lease_req.set_worker_incarnation(77);
+  lease_req.set_snapshot_fence(snap.snapshot_fence());
+  lm::AdmissionTicket ticket;
+  {
+    grpc::ClientContext ctx;
+    const auto st = mgr_stub->IssueLease(&ctx, lease_req, &ticket);
+    ASSERT_TRUE(st.ok()) << st.error_message();
+  }
+
+  // Submitter 仅带 mTLS 证书 + 票据（不带 Bearer token）提交成功
+  *task_req.mutable_ticket() = ticket;
+  lm::TaskResult res;
+  {
+    grpc::ClientContext ctx;
+    const auto st = sub_stub->Submit(&ctx, task_req, &res);
+    ASSERT_TRUE(st.ok()) << st.error_message();
+  }
+  EXPECT_EQ(res.exit_code(), 0);
+  EXPECT_EQ(res.stdout_tail(), "ok\n");
+
+  server->Shutdown();
+  events.stop();
 }
 
 }  // namespace

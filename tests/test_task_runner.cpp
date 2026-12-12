@@ -125,4 +125,30 @@ TEST(TaskRunner, Cancel) {
   EXPECT_LT(r.exec_ms, 2000U);
 }
 
+TEST(TaskRunner, TimeoutEnforcedAfterStdoutAndStderrClosed) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto r = run_task(sh("exec >/dev/null 2>&1; sleep 2", 150));
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+  EXPECT_EQ(r.exit_code, kExitTimeout);
+  EXPECT_TRUE(r.timed_out);
+  EXPECT_LT(ms, 1000);
+}
+
+TEST(TaskRunner, CancelEnforcedAfterStdoutAndStderrClosed) {
+  std::atomic<bool> cancel{false};
+  std::thread t([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    cancel.store(true);
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto r = run_task(sh("exec >/dev/null 2>&1; sleep 5", 5000), [&] { return cancel.load(); });
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+  t.join();
+  EXPECT_EQ(r.exit_code, kExitCancelled);
+  EXPECT_TRUE(r.cancelled);
+  EXPECT_LT(ms, 1500);
+}
+
 }  // namespace

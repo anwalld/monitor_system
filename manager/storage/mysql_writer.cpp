@@ -77,7 +77,8 @@ void MysqlWriter::consume(std::vector<MysqlItem> items) {
 std::string MysqlWriter::sql_metrics(const std::vector<MetricsRow>& rows) const {
   std::string sql =
       "INSERT INTO node_metrics_5m (node_id, bucket_start, cpu_avg, cpu_max, runq_p99_max_us, "
-      "mem_avail_min, net_rtt_avg_ms, net_timeout_rate, net_retrans_rate, score_avg, samples) VALUES ";
+      "mem_avail_min, net_rtt_avg_ms, net_timeout_rate, net_retrans_rate, score_avg, samples, "
+      "net_samples, last_batch_id) VALUES ";
   bool first = true;
   for (const auto& r : rows) {
     if (!first) sql += ',';
@@ -86,13 +87,30 @@ std::string MysqlWriter::sql_metrics(const std::vector<MetricsRow>& rows) const 
            sql_num(r.cpu_avg) + "," + sql_num(r.cpu_max) + "," + num_or_null(r.runq_p99_max_us) +
            "," + sql_num(r.mem_avail_min) + "," + num_or_null(r.net_rtt_avg_ms) + "," +
            num_or_null(r.net_timeout_rate) + "," + num_or_null(r.net_retrans_rate) + "," +
-           sql_num(r.score_avg) + "," + std::to_string(r.samples) + ")";
+           sql_num(r.score_avg) + "," + std::to_string(r.samples) + "," +
+           std::to_string(r.net_samples) + "," + db_.quote(r.batch_id) + ")";
   }
+  const std::string same = "last_batch_id=VALUES(last_batch_id) AND VALUES(last_batch_id)<>''";
+  auto net_merge = [&](const char* col) {
+    const std::string c(col);
+    return c + "=IF(" + same + "," + c + ",IF(net_samples+VALUES(net_samples)=0,NULL,"
+           "(COALESCE(" + c + ",0)*net_samples+COALESCE(VALUES(" + c + "),0)*VALUES(net_samples))"
+           "/(net_samples+VALUES(net_samples))))";
+  };
   sql +=
-      " ON DUPLICATE KEY UPDATE cpu_avg=VALUES(cpu_avg), cpu_max=VALUES(cpu_max), "
-      "runq_p99_max_us=VALUES(runq_p99_max_us), mem_avail_min=VALUES(mem_avail_min), "
-      "net_rtt_avg_ms=VALUES(net_rtt_avg_ms), net_timeout_rate=VALUES(net_timeout_rate), "
-      "net_retrans_rate=VALUES(net_retrans_rate), score_avg=VALUES(score_avg), samples=VALUES(samples)";
+      " ON DUPLICATE KEY UPDATE "
+      "cpu_avg=IF(" + same + ",cpu_avg,(cpu_avg*samples+VALUES(cpu_avg)*VALUES(samples))/NULLIF(samples+VALUES(samples),0)), "
+      "cpu_max=IF(" + same + ",cpu_max,GREATEST(cpu_max,VALUES(cpu_max))), "
+      "runq_p99_max_us=IF(" + same + ",runq_p99_max_us,IF(runq_p99_max_us IS NULL,VALUES(runq_p99_max_us),"
+      "IF(VALUES(runq_p99_max_us) IS NULL,runq_p99_max_us,GREATEST(runq_p99_max_us,VALUES(runq_p99_max_us))))), "
+      "mem_avail_min=IF(" + same + ",mem_avail_min,LEAST(mem_avail_min,VALUES(mem_avail_min))), " +
+      net_merge("net_rtt_avg_ms") + ", " +
+      net_merge("net_timeout_rate") + ", " +
+      net_merge("net_retrans_rate") + ", "
+      "score_avg=IF(" + same + ",score_avg,(score_avg*samples+VALUES(score_avg)*VALUES(samples))/NULLIF(samples+VALUES(samples),0)), "
+      "samples=IF(" + same + ",samples,samples+VALUES(samples)), "
+      "net_samples=IF(" + same + ",net_samples,net_samples+VALUES(net_samples)), "
+      "last_batch_id=VALUES(last_batch_id)";
   return sql;
 }
 
@@ -183,6 +201,31 @@ bool MysqlWriter::exec(const char* what, const std::string& sql, std::size_t row
   return false;
 }
 
+bool MysqlWriter::ensure_metrics_columns() {
+  if (schema_checked_) return true;
+  const auto columns = db_.query(
+      "SELECT LOWER(COLUMN_NAME) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+      "AND TABLE_NAME='node_metrics_5m' AND COLUMN_NAME IN ('net_samples','last_batch_id')");
+  if (!columns) return false;
+  bool have_samples = false;
+  bool have_batch = false;
+  for (const auto& row : *columns) {
+    if (row.empty()) continue;
+    if (row[0] == "net_samples") have_samples = true;
+    if (row[0] == "last_batch_id") have_batch = true;
+  }
+  if (!have_samples &&
+      !db_.exec("ALTER TABLE node_metrics_5m ADD COLUMN net_samples INT NOT NULL DEFAULT 0")) {
+    return false;
+  }
+  if (!have_batch && !db_.exec(
+          "ALTER TABLE node_metrics_5m ADD COLUMN last_batch_id VARCHAR(64) NOT NULL DEFAULT ''")) {
+    return false;
+  }
+  schema_checked_ = true;
+  return true;
+}
+
 void MysqlWriter::flush(int64_t now_wall_ms, int64_t now_mono_ms, bool all) {
   if (!opt_.db.enabled) {
     agg_.take_all();
@@ -231,9 +274,24 @@ void MysqlWriter::flush(int64_t now_wall_ms, int64_t now_mono_ms, bool all) {
     tasks_.restore(std::move(inserts));
     return;
   }
+  if (!retry_buckets_.empty() || agg_.open_buckets() > 0) {
+    if (!ensure_metrics_columns()) {
+      ++errors_;
+      if (err_log_.allow()) {
+        spdlog::warn("MySQL 指标列检查失败，保留聚合桶待重试: {}", db_.error());
+      }
+      return;
+    }
+  }
+  // last_batch_id 只能识别每个桶最近一次写入。先单独确认上一批，
+  // 否则同桶迟到样本会覆盖批次号，整条语句重放时两批都被再次累加。
+  if (!retry_buckets_.empty()) {
+    if (!exec("node_metrics_5m", sql_metrics(retry_buckets_), retry_buckets_.size()) && lost()) {
+      return;
+    }
+    retry_buckets_.clear();
+  }
   auto buckets = all ? agg_.take_all() : agg_.take_finished(now_wall_ms);
-  buckets.insert(buckets.begin(), retry_buckets_.begin(), retry_buckets_.end());
-  retry_buckets_.clear();
   if (!buckets.empty() && !exec("node_metrics_5m", sql_metrics(buckets), buckets.size()) && lost()) {
     retry_buckets_ = std::move(buckets);
   }
