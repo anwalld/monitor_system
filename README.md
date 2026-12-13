@@ -1,16 +1,18 @@
-# linux-monitor · Linux 集群监控与任务调度
+# linux-monitor · Linux cluster monitoring and task scheduling
+
+**English** · [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/anwalld/monitor_system/actions/workflows/ci.yml/badge.svg)](https://github.com/anwalld/monitor_system/actions/workflows/ci.yml) · [MIT](LICENSE) · C++17 · gRPC · eBPF · Python 3.11 · Vue 3
 
-Worker 每秒采集 CPU、调度延迟、可用内存和网卡质量。Manager 结合节点负载、在途任务和剩余并发容量，按权重抽样选择 Worker。客户端拿到地址后直连 Worker 提交任务，因此大块输入和执行结果无需经过 Manager。
+Each Worker samples CPU usage, scheduling latency, available memory and network interface quality once per second. The Manager uses weighted sampling to select a Worker based on load, in-flight tasks and remaining capacity. Clients submit tasks directly to the selected Worker, keeping large inputs and results off the Manager.
 
-[快速开始](#快速开始) · [架构](#架构) · [票据与机器人联动](#票据与机器人联动) · [实测结果](#实测结果) · [构建](#构建) · [测试](#测试) · [参考](#参考) · [目录](#目录)
+[Quick start](#quick-start) · [Architecture](#architecture) · [Tickets and robotics](#tickets-and-robotics) · [Benchmarks](#benchmarks) · [Build](#build) · [Tests](#tests) · [Reference](#reference) · [Repository layout](#repository-layout)
 
-## 快速开始
+## Quick start
 
-### 在一台机器上看采样
+### Sample a single host
 
-从仓库根目录使用 Docker 构建 Linux 版本。首次构建需要下载依赖。默认配置支持从 `/proc/stat` 读取 CPU 数据，无需先加载内核模块或启动数据库。
+Build the Linux binaries with Docker from the repository root. The first build downloads dependencies. The default configuration can read CPU data from `/proc/stat` without a kernel module or database.
 
 ```bash
 git clone https://github.com/anwalld/monitor_system.git
@@ -25,97 +27,97 @@ docker run --rm -it -v "$PWD":/src:ro -w /src lm-builder \
   ./build-linux/worker/worker -c config/worker.yaml --dry-run
 ```
 
-看到持续输出的 JSON 样本后，检查 `node_id`、递增的 `seq`、`cpu_busy` 和 `mem_avail_ratio`。按 Ctrl+C 退出。普通容器缺少内核探针或原始套接字权限时，部分指标可能缺失。`--dry-run` 只打印采样，不向 Manager 注册。
+Check the JSON stream for `node_id`, an increasing `seq`, `cpu_busy` and `mem_avail_ratio`. Press Ctrl+C to exit. Containers without permission to load kernel probes or open raw sockets may omit some metrics. With `--dry-run`, the Worker prints samples without registering with the Manager.
 
-### 启动 Manager 和看板
+### Start the Manager and dashboard
 
-在 Linux 主机上安装 Docker Compose v2。按[部署说明](deploy/README.md)复制环境文件并填写 `REDIS_PASSWORD`、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`，按需设置 `API_TOKEN`。部署用的 Redis 和 MySQL 会发布端口，请在受控网络中运行并限制外部访问。
+Install Docker Compose v2 on a Linux host. Follow the [deployment guide](deploy/README.md) to copy the environment file and set `REDIS_PASSWORD`, `MYSQL_ROOT_PASSWORD`, `MYSQL_PASSWORD` and optionally `API_TOKEN`. The deployment exposes Redis and MySQL ports. Use a controlled network and restrict external access.
 
 ```bash
 cd deploy
 cp -n .env.example .env
-# 编辑 .env 后启动服务
+# Edit .env before starting the services
 docker compose up -d --build --wait
 docker compose ps
 curl -fsS http://127.0.0.1/api/health
 cd ..
 ```
 
-默认在浏览器打开 Manager 主机的 80 端口。自定义 `HTTP_PORT` 后，健康检查和浏览器地址都要换端口。检查响应中的 `redis` 字段确认热存储是否可用。Worker 尚未接入时，看板的节点列表为空。
+Open the Manager host on port 80 in a browser. If you change `HTTP_PORT`, update both the health check and browser URL. The `redis` field in the response indicates whether hot storage is available. The dashboard lists no nodes until a Worker connects.
 
-### 接入 Worker
+### Connect a Worker
 
-在目标机上执行 [check-worker-host.sh](deploy/check-worker-host.sh) 检查内核、BTF 和网卡。在构建机上准备与目标机架构一致的 `build-linux/worker/worker`，配置好 SSH 和免密 sudo 后执行以下命令。将示例地址和主机名替换为实际值。
+Run [check-worker-host.sh](deploy/check-worker-host.sh) on the target to check the kernel, BTF and network interfaces. On the build host, prepare `build-linux/worker/worker` for the target architecture and configure SSH and passwordless sudo. Replace the example address and hostname below.
 
 ```bash
 deploy/install-worker.sh -m 192.0.2.10:50051 -u ubuntu worker1 worker2
 ```
 
-安装脚本会在目标机编译并加载 cpustat，安装 systemd 服务并保留已有配置。用 `systemctl status lm-worker` 和 `journalctl -u lm-worker -n 50` 检查上报。需要执行任务时，再在 [worker.yaml](config/worker.yaml) 开启任务服务并设置允许执行的命令和认证方式。
+The installer builds and loads cpustat on the target, installs a systemd service and preserves existing configuration. Check reporting with `systemctl status lm-worker` and `journalctl -u lm-worker -n 50`. To run tasks, enable the task service in [worker.yaml](config/worker.yaml) and configure allowed commands and authentication.
 
-## 架构
+## Architecture
 
 ```mermaid
 flowchart LR
-  client[客户端] -->|Allocate| manager[Manager]
+  client[Client] -->|Allocate| manager[Manager]
   client -->|Submit| worker[Worker]
   worker -->|Report / OnTaskEvent| manager
   manager -->|Probe / Rescue| worker
-  manager --> redis[(Redis 热数据)]
-  manager --> mysql[(MySQL 聚合与任务记录)]
-  manager -->|REST / WebSocket| web[Vue 看板]
-  redis --> ai[AI 服务]
+  manager --> redis[(Redis hot data)]
+  manager --> mysql[(MySQL aggregates and task records)]
+  manager -->|REST / WebSocket| web[Vue dashboard]
+  redis --> ai[AI service]
   mysql --> ai
-  ai -->|诊断与日报| mysql
-  ai -->|可选预测因子| manager
-  ai -->|问答与诊断| web
+  ai -->|Diagnostics and daily reports| mysql
+  ai -->|Optional forecast factor| manager
+  ai -->|Q&A and diagnostics| web
 ```
 
-| 模块 | 关键实现 |
+| Component | Implementation |
 | --- | --- |
-| 采集 | [cpustat](kmod/cpustat/) 共享页、[eBPF](bpf/) 调度延迟、[多网卡探测](worker/netprobe/) |
-| 调度 | [节点表](manager/ingest/node_table.cpp) 维护状态和容量，[分配服务](manager/api/scheduler_service.cpp) 选择节点并记录在途任务 |
-| 存储 | [独立写线程](manager/storage/) 处理热数据和冷数据。数据库短暂断开时，分配仍可继续，缓冲容量有限 |
-| 运维 | [看板](web/) 展示节点、事件和诊断，[AI 服务](ai/) 提供问答、日报和可选负载预测，预测推送默认关闭 |
+| Collection | [cpustat](kmod/cpustat/) shared page, [eBPF](bpf/) scheduling latency and [per-interface probes](worker/netprobe/) |
+| Scheduling | The [node table](manager/ingest/node_table.cpp) tracks state and capacity. The [allocation service](manager/api/scheduler_service.cpp) selects nodes and tracks in-flight tasks. |
+| Storage | [Dedicated writer threads](manager/storage/) handle hot and cold data. Allocation continues during brief database outages with limited buffering. |
+| Operations | The [dashboard](web/) shows nodes, events and diagnostics. The [AI service](ai/) provides Q&A, daily reports and optional load forecasts. Forecast updates are off by default. |
 
-## 票据与机器人联动
+## Tickets and robotics
 
-**任务准入**与**同机遥测**可分别启用，样例配置默认关闭两者。配置约束和验证范围见[边缘遥测与票据验收记录](docs/edge-telemetry-validation.md)。
+**Task admission** and **local telemetry** work independently. Both are disabled in the sample configuration. See [validation notes](docs/edge-telemetry-validation.md) for configuration constraints and test coverage.
 
-1. 启用票据时，在 [Manager](config/manager.yaml) 设置 `allocation.require_ticket`，在 Worker 启用 `task.enabled` 和 `task.require_ticket`，配置双向 TLS 并预建私有账本。票据模式与旧 token 互斥。
-2. 客户端在 Allocate 前按[指纹规则](common/include/lm/task_fingerprint.h)绑定命令、参数、超时、ROS 域和工作目录。Submit 使用同一组字段和签发的票据。指定的绝对目录须位于 Worker 配置的 `task.work_root_dir` 下。
-3. Manager 对账时，若任务从快照消失，会向 Worker 查询最终结果。等待确认期间，同一个作业和尝试编号不能再次分配，其它尝试可使用已释放的容量。
-4. 如需接入 [AMR Fleet](https://github.com/anwalld/amr-fleet-ros2)，让 Worker 的 `edge_telemetry_path` 和 ROS 监控节点的 `edge_telemetry_shm_path` 指向同机同一份 [320 字节共享页](common/include/lm/lm_edge_telemetry_abi.h)。配置实际网卡名并检查调度延迟和网络样本是否有效。纯遥测不要求开启任务服务。
+1. For tickets, set `allocation.require_ticket` on the [Manager](config/manager.yaml) and enable `task.enabled` and `task.require_ticket` on the Worker. Configure mutual TLS and provision a private ledger in advance. Ticket mode and legacy tokens are mutually exclusive.
+2. Before Allocate, the client binds the command, arguments, timeout, ROS domain and working directory using the [fingerprint rules](common/include/lm/task_fingerprint.h). Submit uses those same fields and the issued ticket. The absolute directory must be under the Worker's `task.work_root_dir`.
+3. During reconciliation, the Manager queries the Worker for the final result of any task missing from a snapshot. Until confirmation, the same job and attempt ID cannot be reallocated. Other attempts can reuse released capacity.
+4. For [AMR Fleet](https://github.com/anwalld/amr-fleet-ros2), point the Worker's `edge_telemetry_path` and the ROS monitor's `edge_telemetry_shm_path` at the same local [320-byte shared page](common/include/lm/lm_edge_telemetry_abi.h). Set the actual interface name and verify scheduler latency and network samples. Telemetry works with the task service disabled.
 
-## 实测结果
+## Benchmarks
 
-以下为仓库中保存的历史实验。一台虚拟机和两个限 2 核的容器共同执行任务，速率为每秒 8 个任务。每组 10 轮，每轮随机选择一个节点，用 `stress` 持续施压 60 秒。
+These historical runs used one VM and two containers capped at two cores each. The client submitted eight tasks per second. In each of ten runs per policy, `stress` loaded a randomly selected node for 60 seconds.
 
-| 组 | P50 ms | P99 ms | 干扰期 P99 ms | 干扰节点占比降到一半 |
+| Policy | P50 ms | P99 ms | P99 under stress (ms) | Runs in which the stressed node's share halved |
 |---|---|---|---|---|
-| 轮询 | 437 | 1862 | 2336 | 0/10 次 |
-| 加权轮询 | 432 | 2228 | 2392 | 0/10 次 |
-| **本系统（不带预测）** | 434 | **1427** | **1773** | **10/10 次，中位 5.8 秒** |
-| 本系统（带预测） | 427 | 1706 | 1768 | 10/10 次，中位 6.0 秒 |
+| Round robin | 437 | 1862 | 2336 | 0/10 |
+| Weighted round robin | 432 | 2228 | 2392 | 0/10 |
+| **Score without forecasting** | 434 | **1427** | **1773** | **10/10, median 5.8 s** |
+| Score with forecasting | 427 | 1706 | 1768 | 10/10, median 6.0 s |
 
-与轮询相比，未开启预测的调度策略在干扰期将 P99 从 2336 ms 降至 1773 ms。三节点下轮间波动大，统计上还不显著（p 0.15–0.64），负载预测没有带来提升，所以默认不推送。明细见 [`experiments/results/m10-3node/summary.md`](experiments/results/m10-3node/summary.md)。
+Under stress, P99 fell from 2336 ms with round robin to 1773 ms with scoring alone. Results varied widely across runs on three nodes and did not reach statistical significance (p = 0.15–0.64). Forecasting showed no overall benefit, so forecast updates are disabled by default. See the [first experiment](experiments/results/m10-3node/summary.md).
 
-这轮实验里本系统的失败数反而是轮询的约 3 倍：任务集中到少数节点时撞上了 Worker 的并发上限。之后加上**并发上限感知**（Worker 上报上限，Manager 跳过在途已满的节点），用同样的种子复跑：
+The scheduler also recorded roughly three times as many failures as round robin. Concentrating tasks on a few Workers hit their concurrency limits. We repeated the experiment with the same seeds and **capacity checks**. Workers now report their limits and the Manager skips nodes with no free slots.
 
-| 组 | P99 ms | 干扰期 P99 ms | 失败/次 |
+| Policy | P99 ms | P99 under stress (ms) | Failures per run |
 |---|---|---|---|
-| 轮询 | 1372 | 1520 | 15.8 |
-| 加权轮询 | 1179 | 1465 | 12.6 |
-| **本系统** | **924** | **1010** | **10.8**（修正前 115.6） |
+| Round robin | 1372 | 1520 | 15.8 |
+| Weighted round robin | 1179 | 1465 | 12.6 |
+| **Capacity-aware scoring** | **924** | **1010** | **10.8** (previously 115.6) |
 
-本系统失败数降到三组最少，P99 比轮询低 33%，轮间标准差从 602 ms 降到 124 ms；逐轮配对 8–9/10 轮优于轮询，p 0.12–0.20，仍不算显著。明细见 [`experiments/results/cap-3node/summary.md`](experiments/results/cap-3node/summary.md)。
+Capacity-aware scoring had the fewest failures. P99 was 33% lower than round robin and its standard deviation across runs fell from 602 ms to 124 ms. Scoring beat round robin in 8–9 of 10 paired runs, still below statistical significance (p = 0.12–0.20). See the [follow-up experiment](experiments/results/cap-3node/summary.md).
 
-## 构建
+## Build
 
-依赖：CMake ≥ 3.20、C++17 编译器、gRPC、Protobuf、OpenSSL、spdlog、yaml-cpp、hiredis；Manager 另需 mariadb-connector-c 和 Drogon（缺少时 MySQL 写入、看板接口编为桩）；eBPF 需 clang、libbpf、libelf、bpftool（仅 Linux）；看板需 Node.js 20 或更新版本。redis-plus-plus 和 GoogleTest 找不到时自动下载构建。
+Install CMake ≥ 3.20, a C++17 compiler, gRPC, Protobuf, OpenSSL, spdlog, yaml-cpp and hiredis. The Manager also uses mariadb-connector-c and Drogon. Missing dependencies produce stubs for MySQL writes or dashboard endpoints. Linux eBPF builds require clang, libbpf, libelf and bpftool. The dashboard requires Node.js 20 or newer. The build downloads redis-plus-plus and GoogleTest if missing.
 
 <details open>
-<summary><b>Ubuntu 24.04</b>（Worker 与 Manager 的目标环境）</summary>
+<summary><b>Ubuntu 24.04</b> (target for Worker and Manager)</summary>
 
 ```bash
 sudo apt install -y build-essential cmake ninja-build pkg-config \
@@ -123,7 +125,7 @@ sudo apt install -y build-essential cmake ninja-build pkg-config \
     libssl-dev libspdlog-dev libyaml-cpp-dev libhiredis-dev libmariadb-dev \
     libdrogon-dev libjsoncpp-dev uuid-dev zlib1g-dev libpq-dev libsqlite3-dev libbrotli-dev \
     clang llvm libbpf-dev libelf-dev linux-tools-generic
-cmake -S . -B build -G Ninja      # 检查输出中的 eBPF 和数据库支持状态
+cmake -S . -B build -G Ninja      # Check the reported eBPF and database support
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
@@ -131,7 +133,7 @@ ctest --test-dir build --output-on-failure
 </details>
 
 <details>
-<summary><b>macOS</b>（开发机，能编译和跑单元测试，Worker 只能在 Linux 上运行）</summary>
+<summary><b>macOS</b> (development builds and unit tests only, Worker requires Linux)</summary>
 
 ```bash
 brew install cmake ninja grpc protobuf openssl@3 spdlog yaml-cpp hiredis
@@ -142,7 +144,7 @@ cmake --build build && ctest --test-dir build
 </details>
 
 <details>
-<summary><b>在 macOS 上用容器跑 Linux 构建</b></summary>
+<summary><b>Build for Linux in a container on macOS</b></summary>
 
 ```bash
 docker build -f deploy/docker/builder.Dockerfile -t lm-builder .
@@ -152,128 +154,128 @@ docker run --rm -v "$PWD":/src -w /src lm-builder bash -c \
 
 </details>
 
-| CMake 选项 | 默认 | 说明 |
+| CMake option | Default | Description |
 |------|------|------|
-| `LM_BUILD_MANAGER` | ON | 编译 Manager |
-| `LM_BUILD_TESTS` | ON | 编译单元测试 |
-| `LM_ENABLE_TSAN` | OFF | 开启 ThreadSanitizer（用到 gRPC 的测试在该模式下不注册） |
-| `LM_ENABLE_BPF` | AUTO | AUTO：Linux 上找到 clang、bpftool、libbpf 和 BTF 时启用；ON：缺少时报错；OFF：不编译 |
-| `LM_VMLINUX_BTF` | `/sys/kernel/btf/vmlinux` | 生成 `vmlinux.h` 用的 BTF 文件 |
+| `LM_BUILD_MANAGER` | ON | Build the Manager |
+| `LM_BUILD_TESTS` | ON | Build unit tests |
+| `LM_ENABLE_TSAN` | OFF | Enable ThreadSanitizer. Tests using gRPC are excluded in this mode. |
+| `LM_ENABLE_BPF` | AUTO | AUTO enables eBPF on Linux when clang, bpftool, libbpf and BTF are available. ON requires them. OFF skips eBPF. |
+| `LM_VMLINUX_BTF` | `/sys/kernel/btf/vmlinux` | BTF file used to generate `vmlinux.h` |
 
-## 测试
+## Tests
 
 ```bash
-# AI 镜像构建期间生成 Advisor 客户端
+# Generate the Advisor client during the AI image build
 docker build -f deploy/docker/ai.Dockerfile -t lm-ai .
 docker run --rm lm-ai python -m pytest -q
 
-# 看板连接回归和生产构建
+# Run dashboard connection regression tests and a production build
 (cd web && npm ci && node --test tests/*.test.js && npm run build)
 ```
 
-C++ 的 CTest 命令见[快速开始](#快速开始)。要运行存储集成测试，使用隔离的 Redis 和 MySQL 8 测试库，按 [init.sql](deploy/mysql/init.sql) 初始化表，并把 `LM_TEST_REDIS_URI`、`LM_TEST_MYSQL_HOST`、`LM_TEST_MYSQL_USER`、`LM_TEST_MYSQL_PASSWORD` 传给测试进程。未配置服务时对应测试会跳过。内核模块测试需要 Linux 主机提供 `/dev/cpustat`。完整构建矩阵见 [CI](.github/workflows/ci.yml)。
+See [Quick start](#quick-start) for C++ tests with CTest. For storage integration tests, use isolated Redis and MySQL 8 instances, initialize tables with [init.sql](deploy/mysql/init.sql) and pass `LM_TEST_REDIS_URI`, `LM_TEST_MYSQL_HOST`, `LM_TEST_MYSQL_USER` and `LM_TEST_MYSQL_PASSWORD` to the test process. Tests skip unconfigured services. Kernel module tests require `/dev/cpustat` on a Linux host. See the [CI matrix](.github/workflows/ci.yml).
 
-**升级旧库**时，Manager 首次写指标前检查 `net_samples` 和 `last_batch_id`。缺列时需有 ALTER 权限，也可由管理员预先按表定义补齐。网络均值按有效网络样本数合并。单写线程会先确认上次断线的批次，再写入同桶迟到样本。内存缓冲无法在进程退出后恢复。
+**Upgrading an existing database** — Before writing metrics, the Manager checks for `net_samples` and `last_batch_id`. Grant ALTER privileges for missing columns or have an administrator add them using the schema. Network averages are weighted by valid sample counts. After a disconnect, the single writer confirms the previous batch before writing late samples to the same bucket. In-memory buffers do not survive process exit.
 
-## 使用
+## Usage
 
-### Worker 的自动降级
+### Worker fallbacks
 
-| 配置项 | 默认 | 行为 |
+| Setting | Default | Behavior |
 |---|---|---|
-| `cpu_source` | `auto` | 有 `/dev/cpustat` 读共享页，否则回退 `/proc/stat` 并警告；容器内可用 `cgroup` |
-| `runq` | `auto` | 能加载 eBPF 就上报调度延迟 P50、P99、丢弃率，否则只警告，样本不带这三个字段 |
-| `nic_probe` | `auto` | 按 `net.nics` 配置探测；不配时自动选物理网卡、以默认网关为目标；缺 CAP_NET_RAW 时 `nics` 留空 |
+| `cpu_source` | `auto` | Read the shared page at `/dev/cpustat` if available. Otherwise warn and use `/proc/stat`. Containers can use `cgroup`. |
+| `runq` | `auto` | Report scheduling latency P50, P99 and drop rate when eBPF loads. Otherwise warn and omit these three fields. |
+| `nic_probe` | `auto` | Probe interfaces in `net.nics` or automatically select physical interfaces and target the default gateway. Without CAP_NET_RAW, `nics` stays empty. |
 
-### 查看数据
+### Inspect data
 
-在能访问测试 Redis 的终端中设置实际的 `NODE_ID` 和连接参数。
+Set `NODE_ID` and connection parameters in a terminal with access to the test Redis instance.
 
 ```bash
-redis-cli HGETALL "node:${NODE_ID}"                # 最新指标、分数明细与剔除状态
-redis-cli ZRANGE "node:${NODE_ID}:ts" -5 -1        # 最近 5 秒样本
-redis-cli XREVRANGE stream:events + - COUNT 10  # 最近 10 条事件
+redis-cli HGETALL "node:${NODE_ID}"                # Latest metrics, score breakdown and eviction status
+redis-cli ZRANGE "node:${NODE_ID}:ts" -5 -1        # Last five seconds of samples
+redis-cli XREVRANGE stream:events + - COUNT 10  # Ten most recent events
 ```
 
-## 参考
+## Reference
 
 <details>
-<summary><b>普通模式的任务流程与选择权重</b></summary>
+<summary><b>Standard task lifecycle and selection weights</b></summary>
 
 ```
-客户端 ──Allocate──► Manager（选节点，记账 ALLOCATED）
-客户端 ──MarkSent──► Manager（SENT，确认计时重新开始）
-客户端 ──Submit────► Worker（白名单、token）──OnTaskEvent RECEIVED──► Manager（RUNNING）
-                     Worker 执行完 ──────────OnTaskEvent DONE/FAILED──► Manager（销账）
+Client ──Allocate──► Manager (select node, record ALLOCATED)
+Client ──MarkSent──► Manager (SENT, restart acknowledgment timer)
+Client ──Submit────► Worker (allowlist, token) ──OnTaskEvent RECEIVED──► Manager (RUNNING)
+                     Worker finishes ───────────OnTaskEvent DONE/FAILED──► Manager (clear entry)
 ```
 
-确认超时 30 秒（没 MarkSent 的作废，MarkSent 了的计“未确认”），执行超时 300 秒（超时计数 T 加一，按 10 分钟半衰期衰减）。
+Acknowledgments time out after 30 seconds. Unsent allocations expire, while those marked sent count as unconfirmed. Execution times out after 300 seconds and increments counter T, which decays with a 10-minute half-life.
 
-选择权重 = 分数 × f_inflight（在途量超过自身基线时降权）× f_timeout（exp(−0.5·T)）× f_slow（慢启动）× f_pred（AI 预测，默认 1）。Worker 的任务服务默认关闭，开启方法见 [deploy/README.md](deploy/README.md)。
+Selection weight = score × f_inflight (penalty above the node's baseline) × f_timeout (exp(−0.5·T)) × f_slow (slow start) × f_pred (AI forecast, default 1). Enable the optional Worker task service using the [deployment guide](deploy/README.md).
 
 </details>
 
 <details>
-<summary><b>节点状态机</b></summary>
+<summary><b>Node state machine</b></summary>
 
 ```
-新节点 ─► 慢启动 ──5 分钟──► 正常 ──选中概率 < 0.5/N 且 f_timeout 最小──► 急救 ──► 慢启动
-            │                 │                                         （失联则剔除）
-            └──── 剔除条件 ────┴──► 剔除 ──重新上报、连续 5 次正常、探测成功──► 慢启动
+New → Slow start → Normal after 5 minutes
+Normal → Rescue if selection probability < 0.5/N and f_timeout is minimal → Slow start (evict on disconnect)
+Slow start or Normal → Evicted → Slow start after reporting resumes, 5 healthy reports in a row and a successful probe
 ```
 
-- **剔除条件**：3 秒没有上报、关键指标越限、低频探测（每秒一次 `Probe`）连续 3 次失败、最近 5 分钟未确认比例超过全体 3 倍。
-- **慢启动**：权重从 0.2 线性升到 1，期间不叠加在途降权。
-- **急救**：每 1 ms 一条 `Rescue`，最长 10 秒；健康则快速压低超时计数 T，有失败就下调目标、尽快结束。反复急救按 5、10、20 … 60 分钟退避。
+- **Eviction** occurs after 3 seconds without reports, a critical threshold breach, 3 consecutive failed probes (one `Probe` per second), or an unconfirmed rate over the last 5 minutes exceeding 3 times the fleet-wide rate.
+- **Slow start** raises the weight linearly from 0.2 to 1 without applying the in-flight penalty.
+- **Rescue** sends one `Rescue` per millisecond for up to 10 seconds. Healthy responses reduce T quickly. Failures lower the target and end rescue early. Repeated rescues back off for 5, 10, 20, …, 60 minutes.
 
 </details>
 
 <details>
-<summary><b>看板接口</b></summary>
+<summary><b>Dashboard API</b></summary>
 
-| 接口 | 内容 |
+| Endpoint | Response |
 |------|------|
-| `GET /api/nodes`、`/api/nodes/{id}` | 节点实时状态：状态、分数明细、选中概率、CPU、P99、内存、在途、各网卡 |
-| `GET /api/nodes/{id}/series?minutes=60&step_s=5` | 最近 1 小时曲线，降采样到每 5 秒一个点（P99 取桶内最大） |
-| `GET /api/events?limit=200`、`/api/nodes/{id}/events` | `stream:events` 里的事件，新的在前 |
-| `GET /api/health` | 不鉴权，返回 Redis 是否可用 |
-| `WS /ws?token=…&since=<事件 id>` | 先补发 since 之后的事件，再发 `snapshot`；之后每秒 `node_update`，事件实时 `event` |
+| `GET /api/nodes`, `/api/nodes/{id}` | Live state, score breakdown, selection probability, CPU, P99, memory, in-flight count and interface metrics |
+| `GET /api/nodes/{id}/series?minutes=60&step_s=5` | One hour of data in five-second buckets, using the maximum P99 per bucket |
+| `GET /api/events?limit=200`, `/api/nodes/{id}/events` | Events from `stream:events`, newest first |
+| `GET /api/health` | Redis availability, no authentication required |
+| `WS /ws?token=…&since=<event_id>` | Replay events after since, send a `snapshot`, then stream `node_update` every second and `event` in real time |
 
-token 放在 `Authorization: Bearer <token>` 或（WebSocket）`?token=`。开发看板：`VITE_MANAGER=http://127.0.0.1:8080 npm --prefix web run dev`。
-
-</details>
-
-<details>
-<summary><b>存储</b></summary>
-
-- **Redis（热数据）**：`node:{id}` 最新指标与分数、`node:{id}:ts` 秒级样本、`stream:metrics`、`stream:events`（MAXLEN 约 1 万）。
-- **MySQL（冷数据，独立写线程，挂掉不影响调度和 Redis）**：`node` 节点登记；`node_event` 每条事件；`node_metrics_5m` 每节点每 5 分钟一行（按墙上时间对齐）；`task` 任务生命周期，按 1 秒合并写入，超时后迟到的完成会把 `timeout` 改成 `done`。
-- **事件种类**：`slow_start`、`normal`、`evict`、`rescue_start`、`rescue_end`、`diagnosis`。
+Send the token in `Authorization: Bearer <token>` or use `?token=` for WebSocket connections. Start the development dashboard with `VITE_MANAGER=http://127.0.0.1:8080 npm --prefix web run dev`.
 
 </details>
 
 <details>
-<summary><b>AI 服务</b></summary>
+<summary><b>Storage</b></summary>
 
-AI 服务独立运行，从 Redis 和 MySQL 读取监控数据，将诊断和日报写入 MySQL。关闭 AI 后，Manager 仍可分配任务。
+- **Redis (hot)** stores current metrics and scores in `node:{id}`, per-second samples in `node:{id}:ts` and streams in `stream:metrics` and `stream:events` (MAXLEN around 10,000).
+- **MySQL (cold)** uses an independent writer so outages leave scheduling and Redis operational. `node` tracks registrations, `node_event` stores individual events and `node_metrics_5m` stores one row per node per wall-clock five-minute interval. The writer batches `task` lifecycle updates every second. Late completions change `timeout` to `done`.
+- **Events** include `slow_start`, `normal`, `evict`, `rescue_start`, `rescue_end` and `diagnosis`.
 
-- **异常检测**（每秒，纯统计）：每节点每指标 10 分钟窗口，稳健 z 分数 |z| > 4 连续 3 个点算异常，只看变坏方向；`evict`、`rescue_start` 等直接算异常。同一节点 10 分钟只诊断一次，严重度升级除外。
-- **LLM 诊断**：把异常、最近 10 分钟指标、状态转移、任务超时、其他节点中位数交给 LLM，按 JSON schema 输出（severity、summary、causes、actions），pydantic 校验，不合格重试一次。只给建议，不执行操作。
-- **模型接入**：OpenAI 兼容接口，厂商与模型在 `config/ai.yaml`（DeepSeek、通义千问），看板“设置”页选择并填写 API Key。缺 Key、超出每日 token 预算或调用失败时，诊断只含统计结果。
-- **运维问答**：六个只读工具（`list_nodes`、`get_node_metrics`、`get_node_events`、`explain_score`、`get_task_stats`、`get_diagnoses`），看板经 SSE 用函数调用使用；同一套工具也是 MCP server。
-- **负载预测**：阻尼趋势的 Holt 线性指数平滑预测 30 秒后的 CPU 忙碌度，换算为 f_pred 推给 Manager。验收时没有优于“当前值当预测”的朴素基线，默认不推送。
-- **日报**：每天 09:00 汇总前一天，数字全部由代码从 MySQL 算出；LLM 只写正文，写完逐个核对数字，对不上就只发表格。
+</details>
 
-| 接口（经 Nginx `/api/ai/`） | 内容 |
+<details>
+<summary><b>AI service</b></summary>
+
+The standalone service reads monitoring data from Redis and MySQL and writes diagnoses and daily reports to MySQL. The Manager can allocate tasks with AI disabled.
+
+- **Anomaly detection** runs statistical checks every second over a 10-minute window per node and metric. Three consecutive robust z-scores with |z| > 4 in the adverse direction trigger an anomaly. Events such as `evict` and `rescue_start` trigger immediately. Each node gets at most one diagnosis per 10 minutes unless severity increases.
+- **LLM diagnostics** use anomalies, the last 10 minutes of metrics, state transitions, task timeouts and medians from other nodes. Pydantic validates the JSON response (severity, summary, causes, actions) with one retry. Recommendations are advisory only.
+- **Models** use an OpenAI-compatible API. Configure providers and models (DeepSeek, Qwen) in `config/ai.yaml`, then select one and enter its API key in dashboard settings. Missing keys, exhausted daily token budgets and API failures fall back to statistics alone.
+- **Operations Q&A** exposes six read-only tools (`list_nodes`, `get_node_metrics`, `get_node_events`, `explain_score`, `get_task_stats`, `get_diagnoses`) through dashboard function calls over SSE and an MCP server.
+- **Load forecasting** uses Holt's linear exponential smoothing with a damped trend to predict CPU utilization 30 seconds ahead. The service converts this to f_pred for the Manager. Forecast updates default to off because tests showed no improvement over carrying forward the latest value.
+- **Daily reports** summarize the previous day at 09:00. Code computes all figures from MySQL and checks each number in the LLM-generated prose. If any number differs, the report contains only tables.
+
+| Endpoint via Nginx `/api/ai/` | Response |
 |------|------|
-| `GET /api/ai/health` | Redis/MySQL 状态、LLM 是否启用、当日 token |
-| `GET /api/ai/diagnoses`、`/api/ai/diagnoses/{id}` | 诊断列表、单条诊断（含发给模型的上下文） |
-| `GET`/`PUT /api/ai/settings` | 厂商与模型、Key 是否已配置（只返回末 4 位） |
-| `POST /api/ai/chat` | 运维问答，SSE 事件 `tool_call`、`tool_result`、`delta`、`done` |
-| `GET /api/ai/predictions` | 每节点最新预测与 1 小时 MAE |
-| `GET /api/ai/reports`、`POST /api/ai/reports/{day}` | 日报列表、重新生成某天日报 |
+| `GET /api/ai/health` | Redis/MySQL status, LLM availability and daily token usage |
+| `GET /api/ai/diagnoses`, `/api/ai/diagnoses/{id}` | Diagnosis list or individual diagnosis including model context |
+| `GET`/`PUT /api/ai/settings` | Provider, model and key status (last four characters only) |
+| `POST /api/ai/chat` | Operations Q&A with SSE events `tool_call`, `tool_result`, `delta`, `done` |
+| `GET /api/ai/predictions` | Latest prediction and one-hour MAE per node |
+| `GET /api/ai/reports`, `POST /api/ai/reports/{day}` | List daily reports or regenerate a given day |
 
-MCP server（stdio）接入 Claude Code 等客户端：
+Connect the stdio MCP server to a client such as Claude Code.
 
 ```bash
 claude mcp add lm-ops -- ssh "$MANAGER_HOST" \
@@ -283,9 +285,9 @@ claude mcp add lm-ops -- ssh "$MANAGER_HOST" \
 </details>
 
 <details>
-<summary><b>对照实验</b></summary>
+<summary><b>Controlled experiments</b></summary>
 
-`Scheduler.Allocate` 的 `policy` 字段可选 `score`（默认）、`score_nopred`、`rr`（轮询）、`wrr`（按核数的平滑加权轮询）。对照策略只排除失联和探测失败的节点，其余流程相同，四组可以在同一台 Manager 上交替跑。
+Set `policy` in `Scheduler.Allocate` to `score` (default), `score_nopred`, `rr` (round robin) or `wrr` (smooth weighted round robin by core count). Baselines exclude only disconnected nodes and failed probes. All other steps are identical, so the four policies can alternate on one Manager.
 
 ```bash
 python3 experiments/compare_data_server.py --help
@@ -293,56 +295,56 @@ python3 experiments/compare.py --help
 python3 experiments/compare_stats.py --help
 ```
 
-工作负载为 CPU 密集、IO 密集、网络密集按 2:1:1 混合，同一轮四组用同一种子；指标包括 P50、P99、干扰期 P99、吞吐、失败，以及干扰节点占比降到一半的时间。
+Each round uses the same seed across all four policies and mixes CPU-, I/O- and network-intensive tasks in a 2:1:1 ratio. Measurements include P50, P99, P99 under stress, throughput, failures and time for the stressed node's share to halve.
 
 </details>
 
-## 目录
+## Repository layout
 
 ```
-proto/        gRPC 协议：monitor（上报）、task（任务/探测/急救）、advisor（AI 预测）
-kmod/cpustat/ 内核模块：定时把每核空闲时间写进只读共享页 /dev/cpustat
-bpf/          eBPF 程序：run queue 排队延迟直方图
-common/       环形缓冲、seqlock 读端、配置、日志
+proto/        gRPC definitions for monitoring, tasks, probes, rescue and AI forecasts
+kmod/cpustat/ Kernel module publishing per-core idle time to a read-only shared page at /dev/cpustat
+bpf/          eBPF run queue latency histogram
+common/       Ring buffer, seqlock reader, configuration and logging
 worker/       collector/  reporter/  netprobe/  task/  bench/
 manager/      ingest/  scoring/  inflight/  breaker/  api/  storage/  scheduler_loop
-ai/           AI 服务（FastAPI）：检测、诊断、问答工具、负载预测、日报、MCP server
-web/          Vue 3 + Vite + ECharts 看板（Apple HIG 风格，自适应明暗与无障碍）
-experiments/  压测客户端 lm-bench、故障注入与评估脚本、对照实验
-tests/        GoogleTest 单元测试与 Redis、MySQL 集成测试
-deploy/       docker-compose、MySQL 表结构、策略路由与自检脚本、systemd、安装脚本
-openspec/     需求规格与按里程碑划分的变更记录
+ai/           FastAPI detection, diagnostics, Q&A, forecasts, daily reports and MCP server
+web/          Vue 3, Vite and ECharts dashboard with Apple HIG styling, adaptive themes and accessibility
+experiments/  lm-bench client, fault injection, evaluation scripts and controlled experiments
+tests/        GoogleTest unit tests and Redis/MySQL integration tests
+deploy/       Docker Compose, MySQL schema, policy routing, host checks, systemd and installers
+openspec/     Requirements and milestone changes
 ```
 
-## 里程碑
+## Milestones
 
-| 阶段 | 内容 | 验收 |
+| Stage | Scope | Validation |
 |------|------|------|
-| M0 | 双网卡策略路由、主机自检、Redis/MySQL 编排 | ✅ 单台虚拟机 |
-| M1 | proto、/proc 采集、环形缓冲、上报、Manager 写 Redis | ✅ 单台虚拟机 |
-| M2 | cpustat 内核模块 + seqlock 共享页 | ✅ 读取耗时 −99.8%，1000 次加载卸载无泄漏 |
-| M3 | eBPF 调度延迟直方图 | ✅ 与 bcc runqlat 分布距离 0.04 |
-| M4 | 多网卡 ICMP 探测、TCP 重传率、流量 | ✅ netem 弱网只影响对应网卡 |
-| M5 | 评分、剔除、概率选择、在途账、任务流程 | ✅ 打满节点占比 60% → 0，2464 任务无失败 |
-| M6 | 熔断、急救、慢启动、退避、低频探测 | ✅ 2.7 秒剔除，2.2 秒急救恢复 |
-| M7 | 事件流、MySQL 冷数据、REST/WebSocket、看板 | ✅ MySQL 断开 70 秒调度不受影响 |
-| M8 | 异常检测、LLM 诊断 | ✅ 16 次注入全部检出 |
-| M9 | 运维问答（MCP）、负载预测、日报 | ✅ 问答 20 题全对 |
-| M10 | 与轮询、加权轮询对照 | ✅ 三节点完成；加并发上限感知后 P99 低 33%、失败最少；待更大规模重跑 |
+| M0 | Dual-NIC policy routing, host checks, Redis/MySQL deployment | ✅ Single VM |
+| M1 | Protocols, /proc collection, ring buffer, reporting, Manager writes to Redis | ✅ Single VM |
+| M2 | cpustat kernel module and seqlock shared page | ✅ Read time down 99.8%, no leaks in 1,000 load/unload cycles |
+| M3 | eBPF scheduling latency histogram | ✅ Distribution distance of 0.04 from BCC runqlat |
+| M4 | Per-interface ICMP, TCP retransmissions and traffic | ✅ netem degradation isolated to the target interface |
+| M5 | Scoring, eviction, probabilistic selection, in-flight accounting and task lifecycle | ✅ Saturated node's share fell from 60% to 0, no failures in 2,464 tasks |
+| M6 | Circuit breaker, rescue, slow start, backoff and low-frequency probes | ✅ Eviction in 2.7 s, recovery via rescue in 2.2 s |
+| M7 | Event stream, MySQL storage, REST/WebSocket and dashboard | ✅ Scheduling continued through a 70-second MySQL outage |
+| M8 | Anomaly detection and LLM diagnostics | ✅ Detected all 16 injected faults |
+| M9 | Operations Q&A via MCP, load forecasts and daily reports | ✅ Answered all 20 test questions correctly |
+| M10 | Round robin and weighted round robin comparisons | ✅ Three nodes tested. Capacity checks yielded 33% lower P99 than round robin and the fewest failures. Larger runs pending. |
 
-每个里程碑对应一个 [OpenSpec](https://github.com/Fission-AI/OpenSpec) 变更，归档在 `openspec/changes/archive/`，当前需求规格在 `openspec/specs/`。
+Each milestone maps to an [OpenSpec](https://github.com/Fission-AI/OpenSpec) change in `openspec/changes/archive/`. Current requirements live in `openspec/specs/`.
 
-**后续计划**：十几台 Worker 规模下重跑对照实验与故障隔离。
+**Next step** — Repeat the comparisons and fault isolation tests with a dozen or more Workers.
 
-## 贡献者
+## Contributors
 
 <table>
   <tr>
-    <td align="center"><a href="https://github.com/anwalld"><img src="https://github.com/anwalld.png?size=100" width="80" alt="anwalld"/><br/><b>anwalld</b></a><br/>设计、开发、实验</td>
-    <td align="center"><a href="https://claude.com/claude-code"><img src="https://github.com/anthropics.png?size=100" width="80" alt="Claude"/><br/><b>Claude</b></a><br/>结对编程（Claude Code）</td>
+    <td align="center"><a href="https://github.com/anwalld"><img src="https://github.com/anwalld.png?size=100" width="80" alt="anwalld"/><br/><b>anwalld</b></a><br/>Design, development and experiments</td>
+    <td align="center"><a href="https://claude.com/claude-code"><img src="https://github.com/anthropics.png?size=100" width="80" alt="Claude"/><br/><b>Claude</b></a><br/>Pair programming (Claude Code)</td>
   </tr>
 </table>
 
-## 许可证
+## License
 
 [MIT](LICENSE) © 2026 anwalld
